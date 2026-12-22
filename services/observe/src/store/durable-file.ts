@@ -46,7 +46,8 @@ export async function readJsonOrDefault<T>(path: string, fallback: T): Promise<T
 export class AckCursor {
   private readonly path: string;
   private value = 0;
-  private chain: Promise<void> = Promise.resolve();
+  private target = 0;
+  private writing?: Promise<void>;
 
   private constructor(path: string) {
     this.path = path;
@@ -63,15 +64,28 @@ export class AckCursor {
     return this.value;
   }
 
-  /** Advances to seq if it is higher; resolves once persisted. */
-  public advance(seq: number): Promise<void> {
-    this.chain = this.chain.then(async () => {
-      if (seq <= this.value) {
-        return;
+  /**
+   * Advances to seq if it is higher; resolves once a value >= seq is durable.
+   * Calls that arrive while a write is in flight coalesce into one follow-up
+   * write (fewer fsyncs, less flash wear). get() only ever returns a
+   * persisted value, so a crash can only make the cursor lag (safe: resend).
+   */
+  public async advance(seq: number): Promise<void> {
+    if (seq > this.target) {
+      this.target = seq;
+    }
+    while (this.value < seq) {
+      if (!this.writing) {
+        const target = this.target;
+        this.writing = writeFileDurably(this.path, `${JSON.stringify({ ackedThroughSeq: target })}\n`)
+          .then(() => {
+            this.value = Math.max(this.value, target);
+          })
+          .finally(() => {
+            this.writing = undefined;
+          });
       }
-      await writeFileDurably(this.path, `${JSON.stringify({ ackedThroughSeq: seq })}\n`);
-      this.value = seq;
-    });
-    return this.chain;
+      await this.writing;
+    }
   }
 }

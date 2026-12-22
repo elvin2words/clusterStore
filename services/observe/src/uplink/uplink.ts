@@ -63,11 +63,13 @@ export class ObserveUplink {
   private stopped = false;
 
   public constructor(options: ObserveUplinkOptions) {
+    // Per-field defaults: an explicit `undefined` (e.g. from an absent config
+    // section) must not override them.
     this.options = {
-      maxInFlight: 100,
-      ackTimeoutMs: 15_000,
-      pumpIntervalMs: 250,
       ...options,
+      maxInFlight: options.maxInFlight ?? 100,
+      ackTimeoutMs: options.ackTimeoutMs ?? 15_000,
+      pumpIntervalMs: options.pumpIntervalMs ?? 250,
       now: options.now ?? (() => Date.now())
     };
     this.sentThrough = options.cursor.get();
@@ -191,12 +193,20 @@ export class ObserveUplink {
     if (through <= this.options.cursor.get()) {
       return;
     }
-    await this.options.cursor.advance(through);
-    this.inFlight = this.inFlight.filter((seq) => seq > through);
-    if (this.sentThrough < through) {
-      this.sentThrough = through;
-    }
-    this.lastProgressAt = this.options.now();
-    this.lastAckAt = this.lastProgressAt;
+    // Not awaited: later acks keep flowing while the cursor write is in
+    // flight, and the cursor coalesces them. State moves only once durable.
+    this.options.cursor.advance(through).then(
+      () => {
+        this.inFlight = this.inFlight.filter((seq) => seq > through);
+        if (this.sentThrough < through) {
+          this.sentThrough = through;
+        }
+        this.lastProgressAt = this.options.now();
+        this.lastAckAt = this.lastProgressAt;
+      },
+      (error: unknown) => {
+        console.error("[observe] ack cursor write failed; records will be resent", error);
+      }
+    );
   }
 }
