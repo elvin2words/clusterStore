@@ -18,7 +18,7 @@ Observe cannot control equipment, and that rule is enforced in the code structur
 
 ## Commands
 
-Each command below passed on a fresh clone on 2026-12-22 (Windows, Node 24.22.1). The CI definition is [.github/workflows/ci.yml](.github/workflows/ci.yml). It has **not yet run on GitHub**.
+Each command below passed on a fresh clone on 2026-12-22 (Windows, Node 24.22.1). The CI definition is [.github/workflows/ci.yml](.github/workflows/ci.yml). It first ran green on GitHub on 2026-12-22 at commit 06f3bff ([run 51108982954](https://github.com/elvin2words/clusterStore/actions/runs/51108982954)).
 
 ```sh
 npm ci                        # install (dev dependencies only: typescript, tsx)

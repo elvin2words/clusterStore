@@ -27,7 +27,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 
 | Milestone | State | Evidence |
 |---|---|---|
-| M0 Establish the truth | Done (CI defined, not yet run) | See §M0 |
+| M0 Establish the truth | Done (CI green since 2026-12-22) | See §M0 |
 | M1 Capability-aware assets | Done | See §M1 |
 | M2 ClusterStore Observe runtime | Done (host-tested; no hardware) | See §M2 |
 | M3 Outage intelligence | Done (simulated only; no real battery data) | See §M3 |
@@ -37,7 +37,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 
 - Fresh clone of the branch: `npm ci`, `npm run check`, `npm test` (31/31), `test:reference-model` (3/3), `test:overlay-adapter`, `sim:smoke` (asserting), `build`, and `check:live-readiness` (23 pass, 2 warn, 0 fail) all pass.
 - Firmware host CTest: 5/5 suites pass. Built locally with zig cc, CMake and Ninja in a scratch directory.
-- CI workflow is defined ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) with Node, firmware-host and firmware-arm jobs. **It has never run.** It must not be called green until it has.
+- CI workflow is defined ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) with Node, firmware-host and firmware-arm jobs. **First run: green on 2026-12-22 at commit 06f3bff** ([run 51108982954](https://github.com/elvin2words/clusterStore/actions/runs/51108982954)). The Node job had 71 PASS lines (64 suite + 3 reference-model + 4 overlay-adapter), plus sim:smoke, the Observe demo and live-readiness (23 pass, 3 warn). Firmware host CTest passed 5/5. The ARM images built and were uploaded as an artifact.
 - ADRs: [0001 power topology](adr/0001-power-topology.md), [0002 build vs OpenEMS](adr/0002-build-vs-openems.md).
 
 ### M1 — evidence (2026-12-22)
@@ -167,7 +167,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
     - Outage 2: grid returned after 2.5 h. The forecast was censored and consistent, and capacity was refused (too shallow).
     - Outage 3: forecast on the measured capacity, 6.6–11.2 h, actual 8.3 h. Capacity 178.0 Ah (170.0–186.3). The simulator truth was 174.9 Ah.
   - 18/18 uncensored forecasts fell within range.
-  - The bundle verifies, and all 7 tampering cases are detected. CI runs the demo as a step (CI has not run).
+  - The bundle verifies, and all 7 tampering cases are detected. CI runs the demo as a step; it passed in the first CI run.
 - **Performance fixes found by profiling the demo** (50 s → 8 s):
   - `SampleLog.read` decoded every line before `fromSeq`; it now skips by position, falling back to a scan, and serves recent records from memory.
   - `AckCursor` did one fsync'd write per ack; writes now coalesce. That means fewer fsyncs and less flash wear, and the cursor still reports only persisted values.
@@ -221,7 +221,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | Off-device anchor and truncation detection | host-tested (reference receiver) | Real UtilityCore anchor store not built |
 | Offline verifier (chain, report rebuild, analysis re-run) | host-tested | |
 | One-page health report | host-tested (content checked) | Not reviewed by a real owner, insurer or lender |
-| `npm run demo:observe` | simulated, passes locally | Runs in CI once CI runs |
+| `npm run demo:observe` | simulated, passes locally and in CI | |
 
 ### Firmware (STM32G474 native node)
 
@@ -229,7 +229,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 |---|---|---|
 | Node state machine, contactor and precharge sequencing | host-tested (C) | |
 | Dual-slot boot control, persistent state, event journal, CRC32 | host-tested (C) | Duplicate libs removed; one implementation |
-| ARM images (bench, native node, bootloader) | implemented | Built by `build-g474-hal.ps1`; CI job defined, not run; no board bring-up evidence |
+| ARM images (bench, native node, bootloader) | implemented | Built by `build-g474-hal.ps1` and by the CI `firmware-arm` job (green); no board bring-up evidence |
 | SoC estimation | **absent** | `default_soc_pct = 50` constant |
 | Current regulation | **absent in hardware** | Contactors only (ADR 0001) |
 | Firmware signature verification | designed | Needs a vetted crypto library |
