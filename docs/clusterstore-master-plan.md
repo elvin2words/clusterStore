@@ -1,5 +1,10 @@
 # ClusterStore Master Plan
 
+> **Note (2026-12-22):** the vision, capability scope, innovation opportunities and exit
+> criteria below remain the reference. The "Current Production-Readiness Assessment",
+> "Audit Findings" and "Immediate TODO Actions" sections are historical. For current state
+> see [status.md](status.md), and for the plan see [roadmap.md](roadmap.md).
+
 ## Purpose
 
 This document is the single planning reference for ClusterStore across node firmware, the Cluster EMS, the UtilityCore bridge, and the fleet layer above it.
