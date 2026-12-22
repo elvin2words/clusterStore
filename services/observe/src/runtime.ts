@@ -230,7 +230,7 @@ export class ObserveRuntime {
       });
       // The uplink must never block local observation: a broker outage only grows the backlog.
       this.uplink.start().catch((error: unknown) => {
-        console.error("[observe] uplink start failed; will keep logging locally", error);
+        console.error("[observe] uplink not connected at start; logging locally and retrying", error);
       });
     }
 

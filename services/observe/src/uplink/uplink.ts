@@ -43,6 +43,8 @@ export interface UplinkStats {
   inFlight: number;
   published: number;
   resendRounds: number;
+  /** True once the ingest-ack subscription is in place; nothing is published before that. */
+  subscribed: boolean;
   lastAckAt?: string;
 }
 
@@ -61,6 +63,9 @@ export class ObserveUplink {
   private timer?: NodeJS.Timeout;
   private pumping = false;
   private stopped = false;
+  private subscribed = false;
+  private subscribing?: Promise<void>;
+  private nextSubscribeAt = 0;
 
   public constructor(options: ObserveUplinkOptions) {
     // Per-field defaults: an explicit `undefined` (e.g. from an absent config
@@ -76,17 +81,22 @@ export class ObserveUplink {
     this.lastProgressAt = this.options.now();
   }
 
+  /**
+   * Starts the pump, then makes one subscription attempt. If the broker is
+   * unreachable the returned promise rejects (so the caller can log it), but
+   * the pump keeps running and retries the subscription once connectivity
+   * returns: an outage at boot must not stop uploads until a restart.
+   */
   public async start(): Promise<void> {
-    const { transport, siteId, deviceId } = this.options;
-    transport.onConnect(() => {
+    this.options.transport.onConnect(() => {
       // A new connection: anything not ingest-acked may be lost in transit.
       this.rewindToCursor();
     });
-    await transport.subscribe(observeAckTopic(siteId, deviceId), (payload) => this.onAck(payload));
     this.timer = setInterval(() => {
       void this.pump();
     }, this.options.pumpIntervalMs);
     this.timer.unref();
+    await this.ensureSubscribed();
   }
 
   public async stop(): Promise<void> {
@@ -112,6 +122,7 @@ export class ObserveUplink {
       inFlight: this.inFlight.length,
       published: this.published,
       resendRounds: this.resendRounds,
+      subscribed: this.subscribed,
       lastAckAt: this.lastAckAt === undefined ? undefined : new Date(this.lastAckAt).toISOString()
     };
   }
@@ -119,6 +130,15 @@ export class ObserveUplink {
   /** One pump step; exposed for deterministic tests. */
   public async pump(): Promise<void> {
     if (this.pumping || this.stopped || !this.options.transport.isConnected()) {
+      return;
+    }
+    if (!this.subscribed) {
+      // Publishing before acks can arrive would only cause resends.
+      if (!this.subscribing && this.options.now() >= this.nextSubscribeAt) {
+        void this.ensureSubscribed().catch((error: unknown) => {
+          console.error("[observe] ingest-ack subscription failed; will retry", error);
+        });
+      }
       return;
     }
     this.pumping = true;
@@ -166,6 +186,32 @@ export class ObserveUplink {
     } finally {
       this.pumping = false;
     }
+  }
+
+  /** One subscription attempt at a time; failures back off before the pump retries. */
+  private ensureSubscribed(): Promise<void> {
+    if (this.subscribed) {
+      return Promise.resolve();
+    }
+    if (!this.subscribing) {
+      const { transport, siteId, deviceId } = this.options;
+      this.subscribing = transport
+        .subscribe(observeAckTopic(siteId, deviceId), (payload) => this.onAck(payload))
+        .then(
+          () => {
+            this.subscribed = true;
+            this.rewindToCursor();
+          },
+          (error: unknown) => {
+            this.nextSubscribeAt = this.options.now() + Math.min(this.options.ackTimeoutMs, 5_000);
+            throw error;
+          }
+        )
+        .finally(() => {
+          this.subscribing = undefined;
+        });
+    }
+    return this.subscribing;
   }
 
   private rewindToCursor(): void {

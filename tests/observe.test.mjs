@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { commandsTopic } from "../packages/contracts/src/index.ts";
 import { MqttTcpClient } from "../services/utilitycore-bridge/src/mqtt-client.ts";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 import {
   AckCursor,
   ListenOnlyCanSource,
@@ -426,6 +427,55 @@ test("Broker outage: records keep logging locally and are all delivered after re
     assert.equal((await AckCursor.open(path.join(f.dir, "cursor.json"))).get(), head);
   } finally {
     await f.cleanup();
+  }
+});
+
+test("Broker down at boot: the uplink retries its subscription and drains once the broker appears", async () => {
+  const dir = await workspace("uplink-boot");
+  // Reserve a port, then free it so nothing is listening when Observe starts.
+  const probe = new FakeMqttBroker();
+  const endpoint = await probe.start();
+  await probe.stop();
+  const deviceTransport = new MqttTcpClient({
+    kind: "mqtt-tcp", host: endpoint.host, port: endpoint.port, clientId: "obs-001",
+    ackTimeoutMs: 500, connectTimeoutMs: 300, reconnect: { initialDelayMs: 50, maxDelayMs: 200 }
+  });
+  const snapshots = Array.from({ length: 40 }, (_, i) =>
+    snapshot(i, [{ signal: "grid_available", value: true, unit: "bool", source: "device_reported", quality: "good" }])
+  );
+  const runtime = new ObserveRuntime({
+    config: baseConfig(dir, { uplink: { mqtt: {}, ackTimeoutMs: 300, pumpIntervalMs: 20, maxInFlight: 25 } }),
+    sources: [new ReplaySource("replay", snapshots)],
+    transport: deviceTransport
+  });
+  let broker;
+  let cloudTransport;
+  const quiet = console.error;
+  console.error = () => {}; // expected connection errors while the broker is down
+  try {
+    await runtime.start({ schedule: false });
+    for (let i = 0; i < 20; i += 1) await runtime.runCycle();
+    await sleep(600); // longer than connectTimeoutMs: the first subscription attempt has failed
+    assert.equal(runtime.uplink.stats().subscribed, false);
+    assert.equal(runtime.cursor.get(), 0);
+
+    broker = new FakeMqttBroker();
+    await broker.start({ port: endpoint.port });
+    cloudTransport = mqttClient({ host: endpoint.host, port: endpoint.port }, "utilitycore-ingest");
+    const receiver = new ReferenceIngestReceiver({ siteId: "site-alpha", deviceId: "obs-001", transport: cloudTransport });
+    await receiver.start();
+    for (let i = 0; i < 20; i += 1) await runtime.runCycle();
+    await waitFor(() => runtime.uplink.stats().subscribed, { what: "ack subscription after boot outage" });
+    await waitFor(() => runtime.cursor.get() === runtime.log.headSeq(), { timeoutMs: 20_000, what: "drain after boot outage" });
+    for (let seq = 1; seq <= runtime.log.headSeq(); seq += 1) {
+      assert.ok(receiver.stored.has(seq), `seq ${String(seq)} not delivered`);
+    }
+  } finally {
+    console.error = quiet;
+    await runtime.stop().catch(() => {});
+    await cloudTransport?.close().catch(() => {});
+    await broker?.stop().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
