@@ -52,7 +52,97 @@
           "fleet_controller"
         ]
       }
-    }
+    },
+    "assetProfiles": [
+      {
+        "profileVersion": 1,
+        "assetId": "node-01",
+        "kind": "battery_node",
+        "topology": "dc_parallel_member",
+        "controlAuthority": "switchable",
+        "signals": [
+          {
+            "signal": "pack_voltage",
+            "unit": "V",
+            "samplePeriodMs": 1000,
+            "source": "measured",
+            "confidence": "unknown"
+          },
+          {
+            "signal": "pack_current",
+            "unit": "A",
+            "samplePeriodMs": 1000,
+            "source": "measured",
+            "confidence": "unknown"
+          },
+          {
+            "signal": "temperature",
+            "unit": "degC",
+            "samplePeriodMs": 1000,
+            "source": "measured",
+            "confidence": "unknown"
+          },
+          {
+            "signal": "soc",
+            "unit": "pct",
+            "samplePeriodMs": 1000,
+            "source": "device_reported",
+            "confidence": "low"
+          }
+        ],
+        "limits": {
+          "maxChargeCurrentA": 20,
+          "maxDischargeCurrentA": 20
+        },
+        "validation": {
+          "basis": "none"
+        }
+      },
+      {
+        "profileVersion": 1,
+        "assetId": "node-02",
+        "kind": "battery_node",
+        "topology": "dc_parallel_member",
+        "controlAuthority": "switchable",
+        "signals": [
+          {
+            "signal": "pack_voltage",
+            "unit": "V",
+            "samplePeriodMs": 1000,
+            "source": "measured",
+            "confidence": "unknown"
+          },
+          {
+            "signal": "pack_current",
+            "unit": "A",
+            "samplePeriodMs": 1000,
+            "source": "measured",
+            "confidence": "unknown"
+          },
+          {
+            "signal": "temperature",
+            "unit": "degC",
+            "samplePeriodMs": 1000,
+            "source": "measured",
+            "confidence": "unknown"
+          },
+          {
+            "signal": "soc",
+            "unit": "pct",
+            "samplePeriodMs": 1000,
+            "source": "device_reported",
+            "confidence": "low"
+          }
+        ],
+        "limits": {
+          "maxChargeCurrentA": 20,
+          "maxDischargeCurrentA": 20
+        },
+        "validation": {
+          "basis": "none"
+        }
+      }
+    ]
   },
   "cycle": {
     "intervalMs": 1000,

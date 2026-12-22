@@ -53,7 +53,33 @@ export function createDefaultConfig() {
         clear_fault_latch: ["service", "technician"],
         acknowledge_alarm: ["operator", "technician", "service", "fleet_controller"]
       }
-    }
+    },
+    // Test fixture nodes model converter-interfaced packs (simulated), so the
+    // allocator behaviour stays testable. Real native nodes are
+    // dc_parallel_member / switchable (ADR 0001): see createNodeProfile.
+    assetProfiles: Array.from({ length: 8 }, (_, index) =>
+      createNodeProfile(`node-${String(index + 1).padStart(2, "0")}`)
+    )
+  };
+}
+
+export function createNodeProfile(assetId, overrides = {}) {
+  const controlAuthority = overrides.controlAuthority ?? "dispatchable";
+  return {
+    profileVersion: 1,
+    assetId,
+    kind: "battery_node",
+    topology:
+      overrides.topology ??
+      (controlAuthority === "dispatchable" ? "converter_interfaced_dc" : "dc_parallel_member"),
+    controlAuthority,
+    signals: [
+      { signal: "pack_voltage", unit: "V", samplePeriodMs: 1_000, source: "measured", confidence: "medium" },
+      { signal: "pack_current", unit: "A", samplePeriodMs: 1_000, source: "measured", confidence: "medium" },
+      { signal: "soc", unit: "pct", samplePeriodMs: 1_000, source: "device_reported", confidence: "low" }
+    ],
+    limits: { maxChargeCurrentA: 20, maxDischargeCurrentA: 20 },
+    validation: { basis: controlAuthority === "dispatchable" ? "simulation" : "none" }
   };
 }
 
@@ -317,7 +343,8 @@ export class InMemoryCommandLedger {
 export function createEmsRuntime({
   nodes = [createNode({ nodeAddress: 1, socPct: 48 }), createNode({ nodeAddress: 2, socPct: 50 })],
   inverterOverrides = {},
-  clock = new FixedClock()
+  clock = new FixedClock(),
+  config = createDefaultConfig()
 } = {}) {
   const canBus = new InMemoryCanBus(nodes);
   const inverter = new InMemoryInverter(inverterOverrides);
@@ -325,7 +352,7 @@ export function createEmsRuntime({
   const watchdog = new InMemoryWatchdog();
   const journal = new InMemoryJournal();
   const controller = new ClusterEmsController({
-    config: createDefaultConfig(),
+    config,
     canBus,
     inverter,
     hmi,

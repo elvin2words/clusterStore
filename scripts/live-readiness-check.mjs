@@ -222,6 +222,44 @@ async function validateCommandInvocation(results, scope, config, description, co
   addPass(results, scope, `${description} uses command '${config.command}'.`);
 }
 
+// Mirrors the physical rules in packages/contracts/src/capabilities.ts; the EMS
+// enforces them again at load.
+function validateAssetProfiles(results, profiles) {
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    addWarn(
+      results,
+      "EMS",
+      "No assetProfiles declared: every node is treated as observable and will never be commanded."
+    );
+    return;
+  }
+  let unvalidated = 0;
+  for (const profile of profiles) {
+    const id = profile?.assetId ?? "<missing assetId>";
+    if (profile?.topology === "dc_parallel_member" && profile?.controlAuthority === "dispatchable") {
+      addFail(results, "EMS", `Asset ${id}: a dc_parallel_member cannot be dispatchable (ADR 0001).`);
+    }
+    if (profile?.controlAuthority === "dispatchable" && profile?.validation?.basis === "none") {
+      addFail(results, "EMS", `Asset ${id}: dispatchable authority needs a validation basis.`);
+    }
+    if (
+      (profile?.controlAuthority === "switchable" || profile?.controlAuthority === "dispatchable") &&
+      profile?.validation?.basis !== "commissioning_test"
+    ) {
+      unvalidated += 1;
+    }
+  }
+  if (unvalidated > 0) {
+    addWarn(
+      results,
+      "EMS",
+      `${String(unvalidated)} asset(s) declare switching or dispatch authority without a commissioning test.`
+    );
+  } else {
+    addPass(results, "EMS", `${String(profiles.length)} asset capability profile(s) declared and commissioned.`);
+  }
+}
+
 async function validateEmsConfig(results, config, configPath) {
   const configDirectory = dirname(configPath);
   const emsConfig = config?.config;
@@ -229,6 +267,8 @@ async function validateEmsConfig(results, config, configPath) {
     addFail(results, "EMS", "EMS daemon config is missing the top-level 'config' object.");
     return;
   }
+
+  validateAssetProfiles(results, emsConfig.assetProfiles);
 
   if (isNonEmptyString(emsConfig.siteId) && isNonEmptyString(emsConfig.clusterId)) {
     addPass(

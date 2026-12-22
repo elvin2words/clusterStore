@@ -1,4 +1,5 @@
 import type {
+  AssetCapabilityProfile,
   AuthorizationRole,
   CommandType,
   DispatchStrategy
@@ -40,4 +41,10 @@ export interface ClusterEmsConfig {
   maxConsecutiveCycleFailures?: number;
   startup: StartupSequencerConfig;
   remoteCommands: RemoteCommandPolicy;
+  /**
+   * What each node can physically do, keyed by nodeId. Nodes without a
+   * profile are treated as observable (never commanded). See
+   * docs/adr/0001-power-topology.md.
+   */
+  assetProfiles?: AssetCapabilityProfile[];
 }

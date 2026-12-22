@@ -1,4 +1,5 @@
 import type { CommandSignature } from "./command-security.ts";
+import type { ControlAuthority } from "./capabilities.ts";
 
 export type ClusterMode =
   | "startup_equalization"
@@ -196,6 +197,7 @@ export interface ClusterTelemetry {
     readyForConnection: boolean;
     serviceLockout: boolean;
     faultFlags: FaultCode[];
+    controlAuthority?: ControlAuthority;
   }>;
   acOutputVoltageV: number;
   acOutputFrequencyHz: number;

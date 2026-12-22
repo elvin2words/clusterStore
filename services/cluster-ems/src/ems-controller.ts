@@ -1,3 +1,9 @@
+import {
+  canDispatch,
+  canSwitch,
+  createCapabilityRegistry,
+  type CapabilityRegistry
+} from "@clusterstore/contracts";
 import type {
   ClusterAlert,
   ClusterMode,
@@ -134,6 +140,8 @@ export class ClusterEmsController {
   private failSafeLatched = false;
   private commandSequence = 0;
   private lastAcceptedRemoteSequence = 0;
+  private readonly capabilities: CapabilityRegistry;
+  private readonly reportedRefusals = new Set<string>();
   private lastInverterState?: GridInverterState;
   private lastNodes?: NodeStatusFrame[];
   private lastGoodAggregateSnapshot?:
@@ -148,6 +156,61 @@ export class ClusterEmsController {
     this.dependencies = dependencies;
     this.dispatchStrategy = dependencies.config.defaultDispatchStrategy;
     this.startupSequencer = new StartupSequencer(dependencies.config);
+    this.capabilities = createCapabilityRegistry(dependencies.config.assetProfiles ?? []);
+  }
+
+  /**
+   * Enforces what each asset can physically do before anything reaches the
+   * node bus:
+   * - dispatchable: commands pass unchanged.
+   * - switchable: contactor and mode pass; per-node current setpoints are
+   *   zeroed, because the asset cannot regulate its own current.
+   * - observable / advisory: no command is sent at all.
+   */
+  private async applyControlAuthority(
+    timestamp: string,
+    commands: NodeCommandFrame[]
+  ): Promise<NodeCommandFrame[]> {
+    const permitted: NodeCommandFrame[] = [];
+    for (const command of commands) {
+      const profile = this.capabilities.profileFor(command.nodeId);
+      if (canDispatch(profile)) {
+        permitted.push(command);
+        continue;
+      }
+      if (canSwitch(profile)) {
+        if (command.chargeSetpointA !== 0 || command.dischargeSetpointA !== 0) {
+          await this.recordRefusalOnce(
+            timestamp,
+            `dispatch:${command.nodeId}`,
+            `Per-node current not sent to ${command.nodeId}: control authority is ${profile.controlAuthority}, not dispatchable.`
+          );
+        }
+        permitted.push({ ...command, chargeSetpointA: 0, dischargeSetpointA: 0 });
+        continue;
+      }
+      await this.recordRefusalOnce(
+        timestamp,
+        `command:${command.nodeId}`,
+        `No command sent to ${command.nodeId}: control authority is ${profile.controlAuthority}.`
+      );
+    }
+    return permitted;
+  }
+
+  private async recordRefusalOnce(timestamp: string, key: string, message: string): Promise<void> {
+    if (this.reportedRefusals.has(key)) {
+      return;
+    }
+    this.reportedRefusals.add(key);
+    await this.dependencies.journal.record({
+      siteId: this.dependencies.config.siteId,
+      clusterId: this.dependencies.config.clusterId,
+      timestamp,
+      kind: "capability.refused",
+      severity: "warning",
+      message
+    });
   }
 
   public async runCycle(): Promise<ClusterTelemetry> {
@@ -185,6 +248,14 @@ export class ClusterEmsController {
       );
 
       for (const nodeId of faultState.isolatedNodeIds) {
+        if (!canSwitch(this.capabilities.profileFor(nodeId))) {
+          await this.recordRefusalOnce(
+            timestamp,
+            `isolate:${nodeId}`,
+            `${nodeId} needs isolation but is not switchable by ClusterStore: manual action or its own protection is required.`
+          );
+          continue;
+        }
         await this.equipmentIo("node_bus", () => this.dependencies.canBus.isolateNode(nodeId));
       }
 
@@ -253,8 +324,9 @@ export class ClusterEmsController {
         );
       }
 
+      const permittedCommands = await this.applyControlAuthority(timestamp, nodeCommands);
       await this.equipmentIo("node_bus", () =>
-        this.dependencies.canBus.writeCommands(nodeCommands)
+        this.dependencies.canBus.writeCommands(permittedCommands)
       );
       await this.recordAlerts(combinedAlerts);
 
@@ -380,7 +452,9 @@ export class ClusterEmsController {
       }
     };
     const commandSequence = this.nextCommandSequence();
-    const knownNodes = nodes ?? this.lastNodes ?? [];
+    const knownNodes = (nodes ?? this.lastNodes ?? []).filter((node) =>
+      canSwitch(this.capabilities.profileFor(node.nodeId))
+    );
     await bestEffort(() =>
       this.dependencies.canBus.writeCommands(
         knownNodes.map((node) => ({
@@ -684,6 +758,32 @@ export class ClusterEmsController {
       issues.push("Cluster is in safe shutdown and will not accept dispatch commands.");
     }
 
+    // Capability checks: refuse what the targeted assets cannot physically do.
+    if (
+      (command.type === "force_charge" || command.type === "force_discharge") &&
+      command.target.nodeIds &&
+      command.target.nodeIds.length > 0
+    ) {
+      for (const nodeId of command.target.nodeIds) {
+        const profile = this.capabilities.profileFor(nodeId);
+        if (!canDispatch(profile)) {
+          issues.push(
+            `${nodeId} cannot regulate its own current (control authority: ${profile.controlAuthority}); per-node force commands need a dispatchable asset.`
+          );
+        }
+      }
+    }
+    if (
+      command.type === "set_dispatch_mode" &&
+      (command.payload.dispatchStrategy === "soc_weighted" ||
+        command.payload.dispatchStrategy === "temperature_weighted") &&
+      !(this.dependencies.config.assetProfiles ?? []).some((profile) => canDispatch(profile))
+    ) {
+      issues.push(
+        `${String(command.payload.dispatchStrategy)} needs at least one dispatchable asset; none is declared.`
+      );
+    }
+
     if (command.type === "force_charge") {
       const currentA = Number(command.payload.currentA ?? 0);
       if (
@@ -912,7 +1012,8 @@ export class ClusterEmsController {
         contactorClosed: node.contactorClosed,
         readyForConnection: node.readyForConnection,
         serviceLockout: node.serviceLockout,
-        faultFlags: node.faultFlags
+        faultFlags: node.faultFlags,
+        controlAuthority: this.capabilities.profileFor(node.nodeId).controlAuthority
       })),
       acOutputVoltageV: inverterState.acOutputVoltageV,
       acOutputFrequencyHz: inverterState.acOutputFrequencyHz,

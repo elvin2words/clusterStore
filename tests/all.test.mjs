@@ -16,6 +16,11 @@ import {
   toNodeStatusPayload
 } from "../packages/contracts/src/index.ts";
 import { FaultManager } from "../services/cluster-ems/src/fault-manager.ts";
+import {
+  createCapabilityRegistry,
+  validateCapabilityProfile
+} from "../packages/contracts/src/capabilities.ts";
+import { ClusterEmsController } from "../services/cluster-ems/src/ems-controller.ts";
 import { allocateCurrent } from "../services/cluster-ems/src/dispatch.ts";
 import {
   ClusterEmsDaemon,
@@ -36,7 +41,8 @@ import {
   createBridgeRuntime,
   createDefaultConfig,
   createEmsRuntime,
-  createNode
+  createNode,
+  createNodeProfile
 } from "./support/in-memory-runtime.mjs";
 import { FakeModbusServer } from "./support/fake-modbus-server.mjs";
 import { FakeMqttBroker } from "./support/fake-mqtt-broker.mjs";
@@ -1600,6 +1606,144 @@ test("Allocator: excludes faulted, locked-out, not-ready and stale nodes", () =>
   assert.ok(Math.abs(allocation[0].chargeCurrentA - 15) < 1e-6);
 });
 
+
+// ---------------------------------------------------------------------------
+// Milestone 1: capability-aware assets. The EMS refuses what an asset cannot
+// physically do (docs/adr/0001-power-topology.md).
+// ---------------------------------------------------------------------------
+
+function configWithProfiles(profiles) {
+  return { ...createDefaultConfig(), assetProfiles: profiles };
+}
+
+test("Capability: unknown assets default to observable and are never commanded", async () => {
+  const runtime = createEmsRuntime({
+    config: configWithProfiles([createNodeProfile("node-01")])
+  });
+  const telemetry = await runtime.controller.runCycle();
+  const sentTo = new Set(runtime.canBus.commandHistory.flat().map((command) => command.nodeId));
+  assert.ok(!sentTo.has("node-02"), "undeclared node-02 must receive no command");
+  assert.equal(
+    telemetry.nodeSocBreakdown.find((node) => node.nodeId === "node-02").controlAuthority,
+    "observable"
+  );
+  assert.ok(
+    runtime.journal.events.some(
+      (event) => event.kind === "capability.refused" && event.message.includes("node-02")
+    )
+  );
+  assert.equal(createCapabilityRegistry([]).profileFor("anything").controlAuthority, "observable");
+});
+
+test("Capability: switchable DC-parallel nodes get contactor commands but no per-node current", async () => {
+  const runtime = createEmsRuntime({
+    config: configWithProfiles([
+      createNodeProfile("node-01", { controlAuthority: "switchable" }),
+      createNodeProfile("node-02", { controlAuthority: "switchable" })
+    ])
+  });
+  const ready = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(ready.clusterMode, "normal_dispatch", "switching is still possible");
+  runtime.clock.advanceMs(1_000);
+  await runtime.controller.runCycle();
+
+  const lastCommands = runtime.canBus.commandHistory.at(-1);
+  assert.equal(lastCommands.length, 2);
+  for (const command of lastCommands) {
+    assert.equal(command.chargeSetpointA, 0);
+    assert.equal(command.dischargeSetpointA, 0);
+  }
+  assert.ok(lastCommands.some((command) => command.contactorCommandClosed));
+  const setpoint = runtime.inverter.setpoints.at(-1);
+  assert.equal(setpoint.operatingMode, "charge", "site-level power still goes to the inverter");
+  assert.ok(setpoint.aggregateChargeCurrentA > 0);
+  assert.ok(
+    runtime.journal.events.some(
+      (event) => event.kind === "capability.refused" && /not dispatchable/.test(event.message)
+    )
+  );
+});
+
+test("Capability: dispatchable nodes keep their per-node setpoints (unchanged behaviour)", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  runtime.clock.advanceMs(1_000);
+  await runtime.controller.runCycle();
+  const lastCommands = runtime.canBus.commandHistory.at(-1);
+  assert.ok(lastCommands.some((command) => command.chargeSetpointA > 0));
+});
+
+test("Capability: per-node force commands and weighted strategies are refused without dispatchable assets", async () => {
+  const runtime = createEmsRuntime({
+    config: configWithProfiles([
+      createNodeProfile("node-01", { controlAuthority: "switchable" }),
+      createNodeProfile("node-02", { controlAuthority: "switchable" })
+    ])
+  });
+  await runUntilMode(runtime, ["normal_dispatch"]);
+
+  const targeted = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "force_charge", { currentA: 5 }, { target: { nodeIds: ["node-01"] } })
+  );
+  assert.equal(targeted.status, "rejected");
+  assert.match(targeted.reason, /node-01 cannot regulate its own current/);
+
+  const siteLevel = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 2, "force_charge", { currentA: 5 })
+  );
+  assert.equal(siteLevel.status, "completed", "site-level force goes through the inverter");
+
+  const weighted = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 3, "set_dispatch_mode", { dispatchStrategy: "soc_weighted" })
+  );
+  assert.equal(weighted.status, "rejected");
+  assert.match(weighted.reason, /needs at least one dispatchable asset/);
+});
+
+test("Capability: a faulted observable asset is not isolated by ClusterStore; the gap is journalled", async () => {
+  const runtime = createEmsRuntime({
+    nodes: [
+      createNode({ nodeAddress: 1 }),
+      createNode({ nodeAddress: 2, faultFlags: ["over_temperature"] })
+    ],
+    config: configWithProfiles([createNodeProfile("node-01")])
+  });
+  const isolated = [];
+  runtime.canBus.isolateNode = async (nodeId) => {
+    isolated.push(nodeId);
+  };
+  await runtime.controller.runCycle();
+  assert.deepEqual(isolated, []);
+  assert.ok(
+    runtime.journal.events.some(
+      (event) => event.kind === "capability.refused" && /node-02 needs isolation/.test(event.message)
+    )
+  );
+});
+
+test("Capability: physically impossible profiles are rejected at load", () => {
+  const bad = createNodeProfile("node-01", {
+    controlAuthority: "dispatchable",
+    topology: "dc_parallel_member"
+  });
+  assert.match(validateCapabilityProfile(bad).join(" "), /cannot be dispatchable/);
+  assert.match(
+    validateCapabilityProfile({ ...createNodeProfile("x"), kind: "unknown" }).join(" "),
+    /unknown kind can only be observable/
+  );
+  assert.match(
+    validateCapabilityProfile({ ...createNodeProfile("x"), validation: { basis: "none" } }).join(" "),
+    /requires a validation basis/
+  );
+  assert.throws(() => createCapabilityRegistry([bad]), /Invalid capability profile/);
+  assert.throws(
+    () => createEmsRuntime({ config: configWithProfiles([bad]) }),
+    /Invalid capability profile/
+  );
+  assert.ok(ClusterEmsController);
+});
+
+// Runner: keep at the end of the file so every test() above is registered.
 let failures = 0;
 for (const testCase of testCases) {
   try {

@@ -28,7 +28,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | Milestone | State | Evidence |
 |---|---|---|
 | M0 Establish the truth | Done (CI defined, not yet run) | See §M0 |
-| M1 Capability-aware assets | Not started | |
+| M1 Capability-aware assets | Done | See §M1 |
 | M2 ClusterStore Observe runtime | Not started | |
 | M3 Outage intelligence | Not started | |
 | M4 Battery Proof | Not started | |
@@ -39,6 +39,15 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 - Firmware host CTest: 5/5 suites pass. Built locally with zig cc, CMake and Ninja in a scratch directory.
 - CI workflow is defined ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) with Node, firmware-host and firmware-arm jobs. **It has never run.** It must not be called green until it has.
 - ADRs: [0001 power topology](adr/0001-power-topology.md), [0002 build vs OpenEMS](adr/0002-build-vs-openems.md).
+
+### M1 — evidence (2026-12-22)
+
+- `packages/contracts/src/capabilities.ts` defines the profile. Each asset declares its kind, topology, control authority (`observable < advisory < switchable < dispatchable`), its signals (unit, sample period, source measured / device-reported / estimated / configured, confidence, optional accuracy), its limits and its validation basis.
+- Physics rules are enforced at load: a `dc_parallel_member` cannot be dispatchable, a `measurement_point` and an `unknown` kind are observable only, and dispatchable needs a validation basis. An invalid profile stops the EMS from starting.
+- Undeclared assets resolve to `observable`. The EMS never sends them a command and never isolates them; the gap is journalled.
+- Switchable assets get contactor commands with zeroed per-node current. Site-level power still goes to the inverter. The EMS rejects per-node `force_*` and SoC/temperature-weighted strategies that no asset can execute.
+- `npm test`: 37/37, including 6 capability tests. Example configs declare the native nodes as `dc_parallel_member` / `switchable` with validation basis `none`, and live-readiness warns about that.
+- Behaviour that changed: per-node setpoints to non-dispatchable nodes (physically invalid, ADR 0001), and commands to undeclared nodes (an unsafe default). Test fixtures declare *simulated* converter-interfaced nodes, so allocator tests stay meaningful.
 
 ## Capability register
 
@@ -52,7 +61,8 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | Hung cycle → no kick; overlapping cycle refused (409) | host-tested | |
 | `clear_fault_latch`: only a failed-startup latch, authorised role, audited; no-op rejected | host-tested | |
 | `acknowledge_alarm` (ack ≠ clear) | host-tested | |
-| Per-node current dispatch (equal / SoC / temperature weighted) | host-tested **as software only** | **Not physically achievable** on native nodes (ADR 0001). To be gated by capability in M1 |
+| Per-node current dispatch (equal / SoC / temperature weighted) | host-tested (simulated dispatchable assets only) | Sent only to `dispatchable` assets; native nodes are `switchable` (ADR 0001) |
+| Capability-aware asset model and enforcement | host-tested | Unknown → observable |
 | Site-level inverter setpoint via Modbus TCP | host-tested against a fake Modbus server | Vendor register maps are not validated |
 | CAN node bus | simulated | JSON file/command shim only, no SocketCAN driver |
 | Modbus RTU | designed | TCP only |
