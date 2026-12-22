@@ -9,6 +9,8 @@ import { ReplayExhaustedError, ReplaySource } from "./sources/replay.ts";
 import type { ObserveSource } from "./sources/source.ts";
 import { ObserveUplink, type UplinkTransport } from "./uplink/uplink.ts";
 import type { LogRecord, QualityFlag, SourceSnapshot } from "./types.ts";
+import type { BatteryEvidenceProfile } from "./intelligence/capacity.ts";
+import { OutageAnalyzer } from "./intelligence/outage-analyzer.ts";
 
 /**
  * ClusterStore Observe runtime profile.
@@ -40,6 +42,11 @@ export interface ObserveConfig {
     pumpIntervalMs?: number;
   };
   http?: { host: string; port: number };
+  /**
+   * Battery facts and sensor accuracy for outage intelligence. Without it the
+   * runtime still records evidence but reports insufficient_evidence.
+   */
+  battery?: BatteryEvidenceProfile;
 }
 
 export type ObserveSourceConfig =
@@ -116,6 +123,10 @@ export interface ObserveAlarm {
 export interface ObserveAnalyzer {
   ingest(record: LogRecord): void;
   summary(): Record<string, unknown>;
+  /** Results to append to the evidence log as event records. */
+  drainEvents?(): Array<{ event: string; at: string; detail: Record<string, unknown> }>;
+  /** Called once when every replay source has run out. */
+  finalize?(): void;
 }
 
 export interface ObserveRuntimeOptions {
@@ -151,6 +162,8 @@ export class ObserveRuntime {
   private cycleInFlight = false;
   private httpAddress?: string;
   private started = false;
+  private finalized = false;
+  private readonly analyzer?: ObserveAnalyzer;
 
   public constructor(options: ObserveRuntimeOptions) {
     const issues = validateObserveConfig(options.config);
@@ -160,6 +173,8 @@ export class ObserveRuntime {
     this.options = options;
     this.config = options.config;
     this.now = options.now ?? (() => new Date());
+    this.analyzer =
+      options.analyzer ?? (options.config.battery ? new OutageAnalyzer({ profile: options.config.battery }) : undefined);
     this.server.on("request", (request, response) => {
       void this.handleRequest(request, response);
     });
@@ -311,6 +326,11 @@ export class ObserveRuntime {
           });
         }
       }
+      if (this.replayFinished() && !this.finalized) {
+        this.finalized = true;
+        this.analyzer?.finalize?.();
+      }
+      await this.flushAnalyzerEvents(written);
     } finally {
       this.cycleInFlight = false;
     }
@@ -350,7 +370,7 @@ export class ObserveRuntime {
       })),
       log: this.started ? this.log.stats() : undefined,
       uplink: this.uplink?.stats(),
-      intelligence: this.options.analyzer?.summary() ?? {
+      intelligence: this.analyzer?.summary() ?? {
         autonomy: {
           status: "insufficient_evidence",
           reasons: ["no_analyzer_configured"]
@@ -361,8 +381,15 @@ export class ObserveRuntime {
 
   private async append(body: Parameters<SampleLog["append"]>[0]): Promise<LogRecord> {
     const record = await this.log.append(body);
-    this.options.analyzer?.ingest(record);
+    this.analyzer?.ingest(record);
     return record;
+  }
+
+  /** Analyzer conclusions become evidence records, so M4 can sign them. */
+  private async flushAnalyzerEvents(written: LogRecord[]): Promise<void> {
+    for (const item of this.analyzer?.drainEvents?.() ?? []) {
+      written.push(await this.append({ kind: "event", event: `intelligence.${item.event}`, at: item.at, detail: item.detail }));
+    }
   }
 
   private dataQuality(): { overall: QualityFlag; good: number; suspect: number; bad: number } {

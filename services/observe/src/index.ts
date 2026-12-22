@@ -10,3 +10,5 @@ export * from "./uplink/uplink.ts";
 export * from "./uplink/reference-receiver.ts";
 export * from "./runtime.ts";
 export * from "./page.ts";
+export * from "./intelligence/capacity.ts";
+export * from "./intelligence/outage-analyzer.ts";

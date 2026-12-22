@@ -30,7 +30,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | M0 Establish the truth | Done (CI defined, not yet run) | See §M0 |
 | M1 Capability-aware assets | Done | See §M1 |
 | M2 ClusterStore Observe runtime | Done (host-tested; no hardware) | See §M2 |
-| M3 Outage intelligence | Not started | |
+| M3 Outage intelligence | Done (simulated only; no real battery data) | See §M3 |
 | M4 Battery Proof | Not started | |
 
 ### M0 — evidence (2026-12-22)
@@ -78,6 +78,56 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 - **Offline page:** `/` is self-contained (no external assets). It shows power flow, outage state, hours remaining (or "insufficient evidence"), data quality and alarms, and carries a SIMULATED banner.
 - **mTLS and TLS:** the client certificate and key are configured through mqtt.js, but **not tested against a TLS broker**.
 
+### M3 — evidence (2026-12-22)
+
+- **Code:**
+  - `services/observe/src/intelligence/` holds `capacity.ts` (window assessment) and `outage-analyzer.ts` (the stateful analyzer, wired into the runtime when the config has a `battery` profile).
+  - The simulator is in `src/sim/` and the acceptance harness in `src/validation/`.
+  - A test fails if the simulator imports estimator code, if the estimator imports simulator or truth code, or if the public index exports either.
+- **Method (transparent physics, no ML):**
+  - Capacity is the coulomb count of measured pack current between two physical anchors, divided by the SoC span between them.
+  - A **full** anchor is a CV charge tail: V ≥ 3.45 V/cell while |I| ≤ 0.07C, just after charging. An **empty** anchor is the loaded low-voltage cutoff: V ≤ 3.0 V/cell under load, then the load drops.
+  - Declared sensor gain and offset errors and gap interpolation are propagated by Monte Carlo. The endpoint SoC span is drawn uniformly over its feasible range.
+  - A discharge that does not reach empty gives only a **lower bound**, reported only if ≥ 50% of nameplate was delivered. Anything else returns `insufficient_evidence` with reason codes.
+  - BMS-reported SoC is never read. A test sets it to 100% throughout and shows the results are identical.
+- **Acceptance:** `npm test` (`tests/observe-intelligence.test.mjs`), 216 seeded SIMULATED runs over 9 scenarios:
+
+  | Scenario | Expected | Runs | Pass | Covered |
+  |---|---|---|---|---|
+  | full_to_empty | estimate | 24 | 24 | 24/24 |
+  | full_to_empty_cold (3–10 °C) | estimate | 24 | 23 | 23/24 |
+  | full_to_empty_gaps (3–8 dropouts) | estimate | 24 | 24 | 24/24 |
+  | full_to_empty_pv (PV during outage) | estimate | 24 | 24 | 24/24 |
+  | full_to_empty_long_rest (6–14 h) | estimate | 24 | 24 | 24/24 |
+  | deep_partial (stops at 55–65%) | lower bound | 24 | 24 | no bound above truth |
+  | partial_to_partial | refuse | 24 | 24 | — |
+  | heavy_missing_data (20–60 min hole) | refuse | 24 | 24 | — |
+  | stuck_current_sensor (45–90 min frozen) | refuse | 24 | 24 | — |
+
+  - Nominal 90% intervals covered truth in **119/120 = 99.2%** of estimates; the target was ≥ 85%. Invalid tests were given 0 estimates and 0 bounds.
+  - The miss was a cold run, with truth just below p05.
+- **Honest reading:**
+  - The intervals are **conservative**: 99% coverage at a nominal 90%, a median half-width of about 4.7%, and a median p50 that is about **2% high** (up to 6%). The p50 bias comes from the endpoint-SoC prior.
+  - Calibration is therefore not demonstrated, only safety against overclaiming.
+  - The first version, which treated the two endpoint errors as independent, reached 85% and sat at the optimistic edge. That was changed for a stated physical reason, not tuned per scenario.
+- **Autonomy:**
+  - Forecasts are made at outage start and hourly. The capacity used is the latest measured estimate, otherwise a nameplate prior of 60–100% bounded below by proven charge.
+  - Current drain comes from measured discharge current during an outage, otherwise from critical-load power through an assumed inverter efficiency of 0.88–0.97.
+  - Load uncertainty comes from the spread of hourly loads over the last 24 h.
+  - Each forecast is scored when the outage ends: covered or missed against exhaustion time, or censored if the grid returned first.
+  - Simulated second outages: 68/68 scored forecasts covered, median |p50 error| 5.2%. That is again conservative.
+- **Shadow recommendations** (logged, never actioned; there is no command path), each with a recorded outcome:
+  - `shed_noncritical_load` when p50 is under 2 h;
+  - `full_charge_for_capacity_test` when there is no recent full-charge reference;
+  - `inspect_low_capacity` when the p95 capacity is under 80% of nameplate.
+- All conclusions are appended to the evidence log as `intelligence.*` event records, ready for M4 signing. The page shows hours remaining, measured capacity and the shadow advice.
+- **Not proven:**
+  - Everything here is simulated. The simulator and the estimator are separate code, but **the same author wrote both from the same general LFP knowledge**, so shared misconceptions would not be caught. Real-pack data is the only real test.
+  - The endpoint-SoC priors (full 97–100%, empty 0–5%) are generic engineering assumptions; they must be confirmed for the pilot pack.
+  - The intervals assume the sensor meets its declared accuracy. A misdeclared or uncalibrated sensor will produce confident, wrong intervals.
+  - Stuck-sensor detection uses 60 identical readings; a coarse-resolution BMS on a constant load could trigger it falsely, which errs towards refusing.
+  - PV during an outage is not modelled in the forecast drain.
+
 ## Capability register
 
 ### Controller stack (pre-Observe; kept, active control deferred)
@@ -113,6 +163,10 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | Crash-safe bounded log, gap markers | host-tested (incl. SIGKILL) | Power-loss behaviour on target storage (SD/eMMC) not tested |
 | Uplink with application-level ingest ack | host-tested | UtilityCore ingest service does not exist yet; reference receiver only |
 | Local offline page | host-tested (served, content checked) | Not usability-tested with an operator |
+| Outage detection, charge/discharge segmentation | simulated + host-tested | Outage = `grid_available` false; needs a trustworthy grid signal on site |
+| Capacity from outage discharges (estimate / lower bound / refuse) | simulated (216 runs) | Not validated on a real pack |
+| Autonomy forecast with interval and scoring | simulated | Conservative; not validated on a real site |
+| Shadow recommendations with outcomes | simulated | Advisory text only, never actioned |
 
 ### Firmware (STM32G474 native node)
 

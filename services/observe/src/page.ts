@@ -77,6 +77,9 @@ export function renderObservePage(): string {
     <h2 style="margin-top:18px">Hours remaining <span class="tag">estimate</span></h2>
     <div class="big" id="hours">—</div>
     <div class="interval" id="hours-sub">waiting for data</div>
+    <h2 style="margin-top:18px">Measured capacity <span class="tag">from outages</span></h2>
+    <div class="big" id="cap">—</div>
+    <div class="interval" id="cap-sub">no outage measured yet</div>
   </section>
   <section>
     <h2>Data quality <span id="dq" class="tag">—</span></h2>
@@ -85,6 +88,8 @@ export function renderObservePage(): string {
   <section>
     <h2>Alarms</h2>
     <div id="alarms"><span class="interval">none</span></div>
+    <h2 style="margin-top:18px">Advice <span class="tag">shadow · not actioned</span></h2>
+    <div id="advice"><span class="interval">none</span></div>
     <h2 style="margin-top:18px">Evidence log</h2>
     <div class="interval" id="log">—</div>
   </section>
@@ -122,6 +127,20 @@ function render(state) {
     document.getElementById("hours").textContent = "—";
     document.getElementById("hours-sub").textContent = "Insufficient evidence" + (a.reasons ? ": " + a.reasons.join(", ") : "");
   }
+  const c = intel.capacity || {};
+  if (c.status === "estimate") {
+    document.getElementById("cap").textContent = c.capacityAh.p50.toFixed(0) + " Ah (" + c.relativeToNameplatePct.p50.toFixed(0) + "% of nameplate)";
+    document.getElementById("cap-sub").textContent = "90% interval " + c.capacityAh.p05.toFixed(0) + "–" + c.capacityAh.p95.toFixed(0) + " Ah · measured " + new Date(c.windowEnd).toLocaleString() + (c.conditions.meanTemperatureC != null ? " at " + c.conditions.meanTemperatureC + " °C" : "");
+  } else if (c.status === "lower_bound") {
+    document.getElementById("cap").textContent = "≥ " + c.capacityAtLeastAh.toFixed(0) + " Ah";
+    document.getElementById("cap-sub").textContent = "Lower bound only: " + (c.reasons || []).join(", ");
+  } else {
+    document.getElementById("cap").textContent = "—";
+    document.getElementById("cap-sub").textContent = "Insufficient evidence" + (c.reasons ? ": " + c.reasons.join(", ") : "");
+  }
+  const recs = (intel.recommendations || []).slice(-3).reverse();
+  document.getElementById("advice").innerHTML = recs.length === 0 ? "<span class='interval'>none</span>" :
+    recs.map((r) => "<div class='alarm warning'><b>" + esc(r.wouldAdvise) + "</b><br><span class='interval'>" + esc(r.rationale) + (r.outcome ? " · outcome: " + esc(r.outcome.result) : "") + "</span></div>").join("");
   const dq = state.dataQuality;
   const dqEl = document.getElementById("dq"); dqEl.textContent = dq.overall + " · " + dq.good + " good / " + dq.suspect + " suspect / " + dq.bad + " bad";
   const now = Date.parse(state.generatedAt);
