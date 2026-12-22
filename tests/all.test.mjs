@@ -1429,6 +1429,34 @@ test("clear_fault_latch re-arms startup after a timed-out startup", async () => 
   assert.notEqual(telemetry.startupStatus?.phase, "failed");
 });
 
+test("clear_fault_latch rejects when nothing is latched, for unauthorised roles, and audits real clears", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  const noop = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "clear_fault_latch")
+  );
+  assert.equal(noop.status, "rejected");
+  assert.match(noop.reason, /No latched fault/);
+
+  const latched = createEmsRuntime({
+    nodes: [createNode({ nodeAddress: 1, socPct: 48, packVoltageMv: 51200 })]
+  });
+  await runUntilMode(latched, ["safe_shutdown"]);
+  const operator = await latched.controller.applyRemoteCommand(
+    buildEmsCommand(latched, 1, "clear_fault_latch", {}, { role: "operator" })
+  );
+  assert.equal(operator.status, "rejected", "operator role may not clear a latch");
+  assert.equal(latched.controller.clusterMode, "safe_shutdown");
+
+  const service = await latched.controller.applyRemoteCommand(
+    buildEmsCommand(latched, 2, "clear_fault_latch")
+  );
+  assert.equal(service.status, "completed", service.reason);
+  const audit = latched.journal.events.find((event) => event.kind === "ems.fault_latch_cleared");
+  assert.ok(audit, "a real clear is journalled");
+  assert.equal(audit.metadata.role, "service");
+});
+
 test("acknowledge_alarm marks active incidents acknowledged and emits one alert each", async () => {
   const runtime = createEmsRuntime({
     nodes: [

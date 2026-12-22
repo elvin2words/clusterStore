@@ -504,13 +504,34 @@ export class ClusterEmsController {
             "Cannot clear latched faults while active incidents remain."
           );
         }
-        // The latched state in the EMS is a failed startup (safe_shutdown).
-        // Clearing it re-arms the startup sequencer so the next cycle re-runs
-        // the full precharge / admission / balancing sequence.
-        if (!this.startupCompleted) {
-          this.startupSequencer.reset();
-          this.clusterMode = "startup_equalization";
+        // The only remotely clearable latch is a failed startup
+        // (safe_shutdown before startup completed). A controller fail-safe
+        // latch needs a process restart, by design. Anything else is not a
+        // latch, and a no-op "clear" is rejected so the audit trail never
+        // records a clear that did not happen.
+        const startupLatched = !this.startupCompleted && this.clusterMode === "safe_shutdown";
+        if (!startupLatched) {
+          return makeCommandAck(
+            command,
+            "rejected",
+            timestamp,
+            this.clusterMode,
+            this.failSafeLatched
+              ? "Controller fail-safe latch requires a controller restart."
+              : "No latched fault to clear."
+          );
         }
+        this.startupSequencer.reset();
+        this.clusterMode = "startup_equalization";
+        await this.dependencies.journal.record({
+          siteId: this.dependencies.config.siteId,
+          clusterId: this.dependencies.config.clusterId,
+          timestamp,
+          kind: "ems.fault_latch_cleared",
+          severity: "warning",
+          message: `Startup fault latch cleared by ${command.requestedBy}.`,
+          metadata: { commandId: command.id, role: command.authorization.role }
+        });
         break;
       }
       case "acknowledge_alarm": {
