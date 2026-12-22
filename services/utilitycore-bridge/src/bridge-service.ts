@@ -3,6 +3,7 @@ import {
   commandAckTopic,
   commandsTopic,
   telemetryTopic,
+  validateRemoteCommandShape,
   wrapAlert,
   wrapCommandAck,
   wrapTelemetry
@@ -21,8 +22,17 @@ export interface ClockPort {
   now(): Date;
 }
 
+export interface MqttPublishOptions {
+  qos?: 0 | 1;
+  retain?: boolean;
+}
+
 export interface MqttBrokerPort {
-  publish(topic: string, payload: string): Promise<void>;
+  /**
+   * Resolves once the message is delivered at the requested QoS (for QoS 1,
+   * after the broker's PUBACK). Rejects if delivery cannot be confirmed.
+   */
+  publish(topic: string, payload: string, options?: MqttPublishOptions): Promise<void>;
   subscribe(
     topic: string,
     handler: (payload: string) => Promise<void>
@@ -86,7 +96,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function unwrapCommandPayload(payload: string): RemoteCommand {
+function unwrapCommandPayload(payload: string): unknown {
   const parsed = JSON.parse(payload) as unknown;
   const envelopePayload =
     isRecord(parsed) &&
@@ -99,7 +109,7 @@ function unwrapCommandPayload(payload: string): RemoteCommand {
     throw new Error("Received command payload is not an object.");
   }
 
-  return envelopePayload as unknown as RemoteCommand;
+  return envelopePayload;
 }
 
 export class UtilityCoreBridgeService {
@@ -142,9 +152,9 @@ export class UtilityCoreBridgeService {
     await this.mqtt.subscribe(
       commandsTopic(this.config.siteId, this.config.clusterId),
       async (payload) => {
-        let command: RemoteCommand;
+        let raw: unknown;
         try {
-          command = unwrapCommandPayload(payload);
+          raw = unwrapCommandPayload(payload);
         } catch (error) {
           await this.journal.record({
             siteId: this.config.siteId,
@@ -160,6 +170,36 @@ export class UtilityCoreBridgeService {
           return;
         }
 
+        // 1. Structure: reject anything that is not a well-typed command.
+        const shapeIssues = validateRemoteCommandShape(raw);
+        if (shapeIssues.length > 0) {
+          const partial = raw as Partial<RemoteCommand>;
+          if (typeof partial.id === "string" && typeof partial.idempotencyKey === "string") {
+            await this.publishCommandAck(
+              {
+                commandId: partial.id,
+                idempotencyKey: partial.idempotencyKey,
+                status: "rejected",
+                timestamp: this.clock.now().toISOString(),
+                reason: shapeIssues.join(" ")
+              },
+              { recordInLedger: false }
+            );
+          } else {
+            await this.journal.record({
+              siteId: this.config.siteId,
+              clusterId: this.config.clusterId,
+              timestamp: this.clock.now().toISOString(),
+              kind: "command.invalid_payload",
+              severity: "warning",
+              message: shapeIssues.join(" ")
+            });
+          }
+          return;
+        }
+        const command = raw as RemoteCommand;
+
+        // 2. Semantics: target, TTL, scopes, payload limits.
         const issues = validateRemoteCommand(command, {
           siteId: this.config.siteId,
           clusterId: this.config.clusterId,
@@ -168,16 +208,47 @@ export class UtilityCoreBridgeService {
         });
 
         if (issues.length > 0) {
-          await this.publishCommandAck({
-            commandId: command.id,
-            idempotencyKey: command.idempotencyKey,
-            status: "rejected",
+          await this.publishCommandAck(
+            {
+              commandId: command.id,
+              idempotencyKey: command.idempotencyKey,
+              status: "rejected",
+              timestamp: this.clock.now().toISOString(),
+              reason: issues.join(" ")
+            },
+            { recordInLedger: false }
+          );
+          return;
+        }
+
+        // 3. Authenticity and policy (signature verification when configured).
+        //    Checked before the idempotency ledger so a forged or unauthorized
+        //    command can never consume a legitimate idempotency key.
+        const authorization = await this.authorizer.authorize(command);
+        if (!authorization.authorized) {
+          await this.publishCommandAck(
+            {
+              commandId: command.id,
+              idempotencyKey: command.idempotencyKey,
+              status: "rejected",
+              timestamp: this.clock.now().toISOString(),
+              reason: authorization.reason ?? "Command authorization failed."
+            },
+            { recordInLedger: false }
+          );
+          await this.journal.record({
+            siteId: this.config.siteId,
+            clusterId: this.config.clusterId,
             timestamp: this.clock.now().toISOString(),
-            reason: issues.join(" ")
+            kind: "command.unauthorized",
+            severity: "critical",
+            message: authorization.reason ?? "Command authorization failed.",
+            metadata: { commandId: command.id, requestedBy: command.requestedBy }
           });
           return;
         }
 
+        // 4. Idempotency.
         if (await this.commandLedger.hasSeen(command.idempotencyKey)) {
           await this.publishCommandAck({
             commandId: command.id,
@@ -190,18 +261,6 @@ export class UtilityCoreBridgeService {
         }
 
         await this.commandLedger.recordReceived(command);
-
-        const authorization = await this.authorizer.authorize(command);
-        if (!authorization.authorized) {
-          await this.publishCommandAck({
-            commandId: command.id,
-            idempotencyKey: command.idempotencyKey,
-            status: "rejected",
-            timestamp: this.clock.now().toISOString(),
-            reason: authorization.reason ?? "Command authorization failed."
-          });
-          return;
-        }
 
         await this.publishCommandAck({
           commandId: command.id,
@@ -272,9 +331,10 @@ export class UtilityCoreBridgeService {
   }
 
   private async publishCommandAck(
-    acknowledgement: CommandAcknowledgement
+    acknowledgement: CommandAcknowledgement,
+    options: { recordInLedger?: boolean } = {}
   ): Promise<void> {
-    if (acknowledgement.idempotencyKey) {
+    if (acknowledgement.idempotencyKey && (options.recordInLedger ?? true)) {
       await this.commandLedger.recordAcknowledgement(acknowledgement);
     }
     await this.mqtt.publish(

@@ -11,6 +11,9 @@ import type {
 } from "@clusterstore/contracts";
 import { UtilityCoreBridgeService, type BufferedMessage, type ClockPort, type ClusterEmsApi, type CommandAuthorizerPort, type CommandLedgerPort, type LocalScadaPort, type LteModemPort, type OperationalJournalPort, type TelemetryBufferPort, type UtilityCoreBridgeConfig } from "./bridge-service.ts";
 import { MqttTcpClient, type MqttTcpClientConfig } from "./mqtt-client.ts";
+import { loadEd25519PublicKey, verifyRemoteCommandSignature } from "./command-signing.ts";
+import { statusTopic } from "@clusterstore/contracts";
+import type { KeyObject } from "node:crypto";
 
 export interface CommandInvocationConfig {
   command: string;
@@ -77,9 +80,22 @@ export type UtilityCoreBridgeLteConfig =
   | HttpJsonLteConfig
   | CommandLteConfig;
 
+export interface SignedCommandAuthorizerConfig {
+  kind: "signed";
+  /** Public keys trusted to sign commands, by keyId (Ed25519, PEM). */
+  trustedKeys: Array<{
+    keyId: string;
+    publicKeyPath?: string;
+    publicKeyPem?: string;
+  }>;
+  allowedRoles?: string[];
+  allowedRequesters?: string[];
+}
+
 export type UtilityCoreBridgeAuthorizerConfig =
   | AllowAllAuthorizerConfig
-  | PolicyAuthorizerConfig;
+  | PolicyAuthorizerConfig
+  | SignedCommandAuthorizerConfig;
 
 export interface UtilityCoreBridgeDaemonConfig {
   bridge: UtilityCoreBridgeConfig;
@@ -619,6 +635,51 @@ function createLtePort(config: UtilityCoreBridgeLteConfig): LteModemPort {
   }
 }
 
+class SignedCommandAuthorizer implements CommandAuthorizerPort {
+  private readonly config: SignedCommandAuthorizerConfig;
+  private readonly policy: PolicyAuthorizer;
+  private trustedKeys?: Map<string, KeyObject>;
+
+  public constructor(config: SignedCommandAuthorizerConfig) {
+    this.config = config;
+    this.policy = new PolicyAuthorizer({
+      kind: "policy",
+      allowedRoles: config.allowedRoles,
+      allowedRequesters: config.allowedRequesters
+    });
+  }
+
+  public async authorize(command: RemoteCommand): Promise<{ authorized: boolean; reason?: string }> {
+    const keys = await this.loadKeys();
+    const verification = verifyRemoteCommandSignature(command, keys);
+    if (!verification.valid) {
+      return { authorized: false, reason: verification.reason };
+    }
+    return this.policy.authorize(command);
+  }
+
+  private async loadKeys(): Promise<Map<string, KeyObject>> {
+    if (this.trustedKeys) {
+      return this.trustedKeys;
+    }
+    const keys = new Map<string, KeyObject>();
+    for (const entry of this.config.trustedKeys ?? []) {
+      const pem =
+        entry.publicKeyPem ??
+        (entry.publicKeyPath ? await readFile(entry.publicKeyPath, "utf8") : undefined);
+      if (!pem) {
+        throw new Error(`Trusted key '${entry.keyId}' has neither publicKeyPem nor publicKeyPath.`);
+      }
+      keys.set(entry.keyId, loadEd25519PublicKey(pem));
+    }
+    if (keys.size === 0) {
+      throw new Error("Signed command authorizer has no trusted keys configured.");
+    }
+    this.trustedKeys = keys;
+    return keys;
+  }
+}
+
 function createAuthorizer(
   config: UtilityCoreBridgeAuthorizerConfig
 ): CommandAuthorizerPort {
@@ -627,7 +688,27 @@ function createAuthorizer(
       return new AllowAllAuthorizer();
     case "policy":
       return new PolicyAuthorizer(config);
+    case "signed":
+      return new SignedCommandAuthorizer(config);
   }
+}
+
+function withDefaultWill(
+  mqtt: MqttTcpClientConfig,
+  bridge: UtilityCoreBridgeConfig
+): MqttTcpClientConfig {
+  if (mqtt.will) {
+    return mqtt;
+  }
+  return {
+    ...mqtt,
+    will: {
+      topic: statusTopic(bridge.siteId, bridge.clusterId),
+      payload: JSON.stringify({ state: "offline", clientId: mqtt.clientId, reason: "connection_lost" }),
+      qos: 1,
+      retain: true
+    }
+  };
 }
 
 async function readRequestBody(request: IncomingMessage): Promise<unknown> {
@@ -663,7 +744,7 @@ export class UtilityCoreBridgeDaemon {
 
   public constructor(config: UtilityCoreBridgeDaemonConfig) {
     this.config = config;
-    this.mqttClient = new MqttTcpClient(config.mqtt);
+    this.mqttClient = new MqttTcpClient(withDefaultWill(config.mqtt, config.bridge));
     this.bridge = new UtilityCoreBridgeService(
       config.bridge,
       this.clock,
@@ -717,6 +798,7 @@ export class UtilityCoreBridgeDaemon {
     this.state.httpAddress = `http://${this.config.http.host}:${String(resolvedPort)}`;
 
     await this.bridge.bindCommandSubscription();
+    await this.publishPresence("online");
     if (this.config.publish.runOnStart ?? true) {
       await this.publishCycle();
     }
@@ -741,7 +823,24 @@ export class UtilityCoreBridgeDaemon {
         resolvePromise();
       });
     });
+    await this.publishPresence("offline");
     await this.mqttClient.close();
+  }
+
+  private async publishPresence(state: "online" | "offline"): Promise<void> {
+    try {
+      await this.mqttClient.publish(
+        statusTopic(this.config.bridge.siteId, this.config.bridge.clusterId),
+        JSON.stringify({
+          state,
+          clientId: this.config.mqtt.clientId,
+          timestamp: this.clock.now().toISOString()
+        }),
+        { qos: 1, retain: true }
+      );
+    } catch (error) {
+      console.error(`[Bridge] failed to publish ${state} presence`, error);
+    }
   }
 
   public async publishCycle(): Promise<void> {
@@ -785,7 +884,11 @@ export class UtilityCoreBridgeDaemon {
       const method = request.method ?? "GET";
 
       if (method === "GET" && url.pathname === "/health") {
-        writeJsonResponse(response, 200, this.snapshotState());
+        writeJsonResponse(response, 200, {
+          ...this.snapshotState(),
+          mqttConnected: this.mqttClient.isConnected(),
+          mqttConnections: this.mqttClient.successfulConnectionCount()
+        });
         return;
       }
 
@@ -851,18 +954,28 @@ export function normalizeUtilityCoreBridgeDaemonConfig(
       ...config.emsApi,
       baseUrl: config.emsApi.baseUrl
     },
-    mqtt: config.mqtt.tls?.caCertPath
-      ? {
-          ...config.mqtt,
-          tls: {
+    mqtt: {
+      ...config.mqtt,
+      passwordFile: resolvePathMaybeRelative(configDirectory, config.mqtt.passwordFile),
+      tls: config.mqtt.tls
+        ? {
             ...config.mqtt.tls,
-            caCertPath: resolvePathMaybeRelative(
-              configDirectory,
-              config.mqtt.tls.caCertPath
-            )
+            caCertPath: resolvePathMaybeRelative(configDirectory, config.mqtt.tls.caCertPath),
+            certPath: resolvePathMaybeRelative(configDirectory, config.mqtt.tls.certPath),
+            keyPath: resolvePathMaybeRelative(configDirectory, config.mqtt.tls.keyPath)
           }
-        }
-      : config.mqtt,
+        : undefined
+    },
+    authorizer:
+      config.authorizer.kind === "signed"
+        ? {
+            ...config.authorizer,
+            trustedKeys: (config.authorizer.trustedKeys ?? []).map((entry) => ({
+              ...entry,
+              publicKeyPath: resolvePathMaybeRelative(configDirectory, entry.publicKeyPath)
+            }))
+          }
+        : config.authorizer,
     lte: (() => {
       switch (config.lte.kind) {
         case "state-file":

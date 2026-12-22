@@ -1,5 +1,10 @@
 import net from "node:net";
 
+// Small MQTT 3.1.1 broker for tests and local smoke runs. Supports QoS 0/1
+// publish (with PUBACK), QoS 1 subscriptions, retained messages, last will,
+// username/password checks and fault injection (withheld PUBACKs, forced
+// disconnects, refused connections).
+
 function encodeRemainingLength(value) {
   const bytes = [];
   let remaining = value;
@@ -61,13 +66,67 @@ function packetPayload(packet) {
   return Buffer.alloc(0);
 }
 
+function readUtf8(buffer, offset) {
+  const length = buffer.readUInt16BE(offset);
+  return {
+    value: buffer.subarray(offset + 2, offset + 2 + length).toString("utf8"),
+    next: offset + 2 + length
+  };
+}
+
+function parseConnect(payload) {
+  let cursor = readUtf8(payload, 0).next; // protocol name
+  const protocolLevel = payload.readUInt8(cursor);
+  const flags = payload.readUInt8(cursor + 1);
+  const keepAliveSeconds = payload.readUInt16BE(cursor + 2);
+  cursor += 4;
+  const clientId = readUtf8(payload, cursor);
+  cursor = clientId.next;
+  const info = {
+    protocolLevel,
+    clientId: clientId.value,
+    cleanSession: (flags & 0b10) !== 0,
+    keepAliveSeconds
+  };
+  if (flags & 0b100) {
+    const willTopic = readUtf8(payload, cursor);
+    const willPayload = readUtf8(payload, willTopic.next);
+    cursor = willPayload.next;
+    info.will = {
+      topic: willTopic.value,
+      payload: willPayload.value,
+      qos: (flags >> 3) & 0x03,
+      retain: (flags & 0b10_0000) !== 0
+    };
+  }
+  if (flags & 0b1000_0000) {
+    const username = readUtf8(payload, cursor);
+    cursor = username.next;
+    info.username = username.value;
+  }
+  if (flags & 0b0100_0000) {
+    info.password = readUtf8(payload, cursor).value;
+  }
+  return info;
+}
+
 export class FakeMqttBroker {
-  constructor() {
+  constructor(options = {}) {
     this.messages = [];
+    this.retained = new Map();
+    this.connections = [];
+    this.pubAcksSent = 0;
+    /** When true, QoS 1 publishes are recorded but never PUBACKed. */
+    this.withholdPubAcks = false;
+    /** When set, CONNECT with other credentials gets CONNACK code 4. */
+    this.credentials = options.credentials;
+    this.clients = new Set();
     this.server = net.createServer((socket) => {
       const client = {
         socket,
-        subscriptions: new Set()
+        subscriptions: new Set(),
+        graceful: false,
+        connectInfo: undefined
       };
       this.clients.add(client);
       let pending = Buffer.alloc(0);
@@ -82,11 +141,15 @@ export class FakeMqttBroker {
           this.handlePacket(client, parsed.packet);
         }
       });
+      socket.on("error", () => {});
       socket.on("close", () => {
         this.clients.delete(client);
+        const will = client.connectInfo?.will;
+        if (will && !client.graceful) {
+          this.route(will.topic, will.payload, will.retain);
+        }
       });
     });
-    this.clients = new Set();
   }
 
   async start(options = {}) {
@@ -110,55 +173,132 @@ export class FakeMqttBroker {
   }
 
   async stop() {
+    for (const client of this.clients) {
+      client.socket.destroy();
+    }
     await new Promise((resolve) => {
       this.server.close(() => resolve());
     });
   }
 
-  async publish(topic, payload) {
-    const packet = Buffer.concat([
-      Buffer.from([0x30]),
-      encodeRemainingLength(encodeUtf8String(topic).length + Buffer.byteLength(payload, "utf8")),
-      encodeUtf8String(topic),
-      Buffer.from(payload, "utf8")
-    ]);
+  /** Simulate a network drop: destroy every client socket without DISCONNECT. */
+  disconnectAll() {
+    for (const client of [...this.clients]) {
+      client.socket.destroy();
+    }
+  }
+
+  connectedClientCount() {
+    return [...this.clients].filter((client) => client.connectInfo).length;
+  }
+
+  subscriberCount(topic) {
+    return [...this.clients].filter((client) => client.subscriptions.has(topic)).length;
+  }
+
+  /** Publish from the "cloud" side to subscribed clients. */
+  async publish(topic, payload, options = {}) {
+    const qos = options.qos ?? 0;
     for (const client of this.clients) {
       if (client.subscriptions.has(topic)) {
-        client.socket.write(packet);
+        this.deliver(client, topic, payload, qos);
+      }
+    }
+  }
+
+  deliver(client, topic, payload, qos = 0, retain = false) {
+    const topicBytes = encodeUtf8String(topic);
+    const payloadBytes = Buffer.from(payload, "utf8");
+    const parts = [topicBytes];
+    if (qos > 0) {
+      this.nextPacketId = ((this.nextPacketId ?? 0) % 0xffff) + 1;
+      parts.push(Buffer.from([(this.nextPacketId >> 8) & 0xff, this.nextPacketId & 0xff]));
+    }
+    parts.push(payloadBytes);
+    const body = Buffer.concat(parts);
+    client.socket.write(
+      Buffer.concat([
+        Buffer.from([0x30 | (qos << 1) | (retain ? 1 : 0)]),
+        encodeRemainingLength(body.length),
+        body
+      ])
+    );
+  }
+
+  route(topic, payload, retain) {
+    this.messages.push({ topic, payload, retain: Boolean(retain) });
+    if (retain) {
+      this.retained.set(topic, payload);
+    }
+    for (const client of this.clients) {
+      if (client.subscriptions.has(topic)) {
+        this.deliver(client, topic, payload, 0);
       }
     }
   }
 
   handlePacket(client, packet) {
-    const packetType = packet.readUInt8(0) >> 4;
+    const firstByte = packet.readUInt8(0);
+    const packetType = firstByte >> 4;
     const payload = packetPayload(packet);
 
     if (packetType === 1) {
-      client.socket.write(Buffer.from([0x20, 0x02, 0x00, 0x00]));
+      const info = parseConnect(payload);
+      client.connectInfo = info;
+      this.connections.push(info);
+      const refused =
+        this.credentials &&
+        (info.username !== this.credentials.username ||
+          info.password !== this.credentials.password);
+      client.socket.write(Buffer.from([0x20, 0x02, 0x00, refused ? 0x04 : 0x00]));
+      if (refused) {
+        client.socket.end();
+      }
       return;
     }
 
     if (packetType === 8) {
       const packetId = payload.readUInt16BE(0);
-      const topicLength = payload.readUInt16BE(2);
-      const topic = payload.subarray(4, 4 + topicLength).toString("utf8");
-      client.subscriptions.add(topic);
+      const topic = readUtf8(payload, 2);
+      const requestedQos = payload.readUInt8(topic.next);
+      client.subscriptions.add(topic.value);
       client.socket.write(
-        Buffer.from([0x90, 0x03, (packetId >> 8) & 0xff, packetId & 0xff, 0x00])
+        Buffer.from([0x90, 0x03, (packetId >> 8) & 0xff, packetId & 0xff, Math.min(requestedQos, 1)])
       );
+      const retained = this.retained.get(topic.value);
+      if (retained !== undefined) {
+        this.deliver(client, topic.value, retained, 0, true);
+      }
       return;
     }
 
     if (packetType === 3) {
-      const topicLength = payload.readUInt16BE(0);
-      const topic = payload.subarray(2, 2 + topicLength).toString("utf8");
-      const message = payload.subarray(2 + topicLength).toString("utf8");
-      this.messages.push({ topic, payload: message });
+      const qos = (firstByte & 0b0110) >> 1;
+      const retain = (firstByte & 0b1) !== 0;
+      const topic = readUtf8(payload, 0);
+      let cursor = topic.next;
+      let packetId;
+      if (qos > 0) {
+        packetId = payload.readUInt16BE(cursor);
+        cursor += 2;
+      }
+      const message = payload.subarray(cursor).toString("utf8");
+      this.route(topic.value, message, retain);
+      if (qos === 1 && !this.withholdPubAcks) {
+        this.pubAcksSent += 1;
+        client.socket.write(Buffer.from([0x40, 0x02, (packetId >> 8) & 0xff, packetId & 0xff]));
+      }
       return;
     }
 
     if (packetType === 12) {
       client.socket.write(Buffer.from([0xd0, 0x00]));
+      return;
+    }
+
+    if (packetType === 14) {
+      client.graceful = true;
+      client.socket.end();
     }
   }
 }
