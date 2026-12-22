@@ -1,9 +1,9 @@
 # ClusterStore Master Plan
 
-> **Note (2026-12-22):** the vision, capability scope, innovation opportunities and exit
-> criteria below remain the reference. The "Current Production-Readiness Assessment",
-> "Audit Findings" and "Immediate TODO Actions" sections are historical. For current state
-> see [status.md](status.md), and for the plan see [roadmap.md](roadmap.md).
+> **Note (2026-12-22):** this plan predates the Observe-first direction. Its vision and
+> capability scope are background only. Its readiness, audit and TODO sections are
+> historical. Current state, milestones and the roadmap are in [status.md](status.md);
+> deferred ideas are in [later.md](later.md).
 
 ## Purpose
 

@@ -1,126 +1,64 @@
-# ClusterStore Platform
+# ClusterStore
 
-ClusterStore is the software backbone for a clustered energy storage system made of PowerHive / BESS nodes, a cluster controller, and the UtilityCore fleet platform above it.
+ClusterStore's first product is **ClusterStore Observe**: a read-only edge device retrofitted to existing solar, battery and generator sites. It is built around one thesis, *every outage is a battery test*:
 
-The main planning and audit reference lives in `docs/clusterstore-master-plan.md`.
+1. **Prove**: use real grid outages as natural capacity tests and keep a signed, tamper-evident battery health record.
+2. **Predict**: say how many hours the site's load will last, with honest uncertainty.
+3. **Advise**: log what it would have done (shadow mode) and compare that with what happened.
 
-This repository now carries the full verified development stack across three runtime layers:
+Observe cannot control equipment, and that rule is enforced in the code structure. The repository also holds the earlier cluster-controller stack (EMS, UtilityCore bridge, STM32G474 node firmware). It is kept and tested, but active control is deferred. See [docs/adr/0001-power-topology.md](docs/adr/0001-power-topology.md) for why per-node current dispatch is not physically achievable on the described node hardware.
 
-1. `firmware/node-firmware` for the embedded node controller contract and cluster-aware state machine.
-2. `firmware/clusterstore-firmware` for the portable native-node firmware workspace, boot-control logic, flash journal, and host-testable C build scaffold.
-3. `services/cluster-ems` for the cluster controller orchestration loop running on DIN rail IPC hardware or equivalent controller hardware.
-4. `services/utilitycore-bridge` for the MQTT/LTE and local SCADA bridge into UtilityCore.
-5. `packages/contracts` for the shared CAN, telemetry, MQTT, and command contracts across the stack.
+**Project status, capability maturity and the roadmap live in one place: [docs/status.md](docs/status.md).**
 
-## What Is Included
+## Requirements
 
-- A capability map that turns the ClusterStore pillars into concrete build requirements.
-- Shared data contracts for node telemetry, EMS control, inverter integration, and UtilityCore telemetry.
-- EMS orchestration code for startup equalization, dispatch allocation, fault isolation, and HMI/watchdog integration.
-- Starter node firmware interfaces for CAN messaging and cluster-aware state transitions.
-- A portable firmware workspace for the native STM32G474 node path with boot-control, journal, and host-side test seams.
-- STM32G474 image targets for CAN bench, native node runtime, and bootloader entry points together with a Cube-style board tree.
-- A first EMS-side `bms_adapter` that normalizes overlay BESS assets into the same node semantics used for native nodes.
-- A UtilityCore bridge with MQTT publishing, command intake, acknowledgements, local SCADA fanout, and local stack smoke coverage.
+- Node.js 24 or newer (CI uses 24), npm 10 or newer
+- For firmware host tests: CMake 3.20+, Ninja and a C compiler
+- For ARM images: `arm-none-eabi-gcc`
 
-## Verified Commands
+## Commands
 
-The following commands are verified on this Windows workspace:
+Each command below passed on a fresh clone on 2026-12-22 (Windows, Node 24.22.1). The CI definition is [.github/workflows/ci.yml](.github/workflows/ci.yml). It has **not yet run on GitHub**.
 
-- `cmd /c npm run audit:full`
-- `cmd /c npm run check`
-- `cmd /c npm test`
-- `cmd /c npm run build`
-- `cmd /c npm run mqtt:mosquitto:check`
-- `cmd /c npm run test:firmware-binding`
-- `cmd /c npm run test:overlay-adapter`
-- `cmd /c npm run sim:smoke`
-- `cmd /c npm run smoke:stack`
-- `cmd /c npm run check:live-readiness`
-- `powershell -ExecutionPolicy Bypass -File firmware/clusterstore-firmware/scripts/check-firmware-env.ps1`
-- `powershell -ExecutionPolicy Bypass -File firmware/clusterstore-firmware/scripts/build-g474-hal.ps1`
-
-## Quick Start
-
-1. Install workspace dependencies with `cmd /c npm install`.
-2. Run `cmd /c npm run audit:full`.
-3. Start the local EMS daemon with `cmd /c npm run start:ems`.
-4. Start the local bridge daemon with `cmd /c npm run start:bridge`.
-5. Run `cmd /c npm run smoke:stack` to boot a fake MQTT broker plus both daemons and verify the end-to-end CLI path.
-
-Example daemon configs live at:
-
-- `services/cluster-ems/config/example.daemon.json`
-- `services/cluster-ems/config/example.live.daemon.json`
-- `services/cluster-ems/config/example.can-adapter.json`
-- `services/cluster-ems/config/example.watchdog-adapter.json`
-- `services/utilitycore-bridge/config/example.daemon.json`
-- `services/utilitycore-bridge/config/example.secure.daemon.json`
-
-To structure-check a live cutover config pair before hardware is online, run:
-
-- `cmd /c npm run check:live-readiness`
-
-To probe real endpoints once credentials and hardware paths are available, run:
-
-- `node scripts/live-readiness-check.mjs --ems <ems-config> --bridge <bridge-config> --probe`
-
-To point the bridge at a real local Mosquitto daemon instead of the fake smoke broker, use:
-
-- `cmd /c npm run mqtt:mosquitto:check`
-- `cmd /c npm run mqtt:mosquitto:run`
-
-## Firmware Status
-
-The STM32Cube G4 driver tree is now imported under `firmware/clusterstore-firmware/bsp/stm32g474/cube_generated/Drivers/`, and the ARM HAL build is wired up. The checked path is:
-
-1. `powershell -ExecutionPolicy Bypass -File firmware/clusterstore-firmware/scripts/check-firmware-env.ps1`
-2. `powershell -ExecutionPolicy Bypass -File firmware/clusterstore-firmware/scripts/build-g474-hal.ps1`
-
-That produces the STM32G474 CAN bench, native node slot images, and bootloader from the portable firmware workspace.
-The cross-build now uses a clean configure by default and carries local bare-metal syscall stubs, so the default ARM build path is reproducible without the earlier cache drift or `nosys` linker noise.
-Keep STM32Cube in the current baseline. The imported driver tree and generated startup/system files are still required by the BSP and the working ARM build.
-
-## Operations Runbook
-
-See `docs/operations-runbook.md` for:
-
-- local daemon bring-up
-- the one-command local validation path through `npm run audit:full`
-- firmware build workflow
-- live config validation and optional endpoint probes
-- live CAN, Modbus, MQTT, LTE, and cloud cutover prerequisites
-- what still requires real hardware, network paths, certificates, or service credentials
-
-See `docs/deployment-guide.md` for the strict commissioning sequence and the exact manual intervention points that still require real site inputs.
-See `docs/master-implementation-walkthrough.md` for the full step-by-step implementation path, `docs/target-state-audit-2026-04-29.md` for the latest target-vs-current audit, `docs/next-development-roadmap.md` for what to build next, and `docs/local-mosquitto-setup.md` for the real local broker path.
-
-## Immediate Product Assumptions
-
-- Intra-cluster comms use CAN at 500 kbps.
-- Grid-side inverter integration uses Modbus RTU or Modbus TCP.
-- Cloud uplink uses MQTT over LTE/4G.
-- The commercial MVP uses equal-current dispatch first, while keeping hooks for SoC-weighted and temperature-weighted dispatch.
-- Node controllers fail safe into standalone-safe behavior if EMS supervision is lost.
-- ClusterStore supports two node deployment modes:
-  native STM32G474 nodes and overlay nodes that supervise existing BESS assets such as Victron, Pylontech, Growatt, or Deye units through Modbus or CAN-BMS adapters.
-- The faster commercial path is the overlay-node path; both modes converge at the Cluster EMS software layer.
-
-## Repository Layout
-
-```text
-docs/
-firmware/clusterstore-firmware/
-firmware/node-firmware/
-packages/contracts/
-services/cluster-ems/
-services/utilitycore-bridge/
+```sh
+npm ci                        # install (dev dependencies only: typescript, tsx)
+npm run check                 # type-check all workspaces
+npm test                      # main suite: EMS, bridge, contracts, adapters, daemons
+npm run test:reference-model  # JS reference model of node firmware (not the C code)
+npm run test:overlay-adapter  # overlay BMS adapter
+npm run sim:smoke             # asserted end-to-end simulator run (fault, ack, recovery)
+npm run build                 # emit dist/ for the daemons
+npm run check:live-readiness  # structure-check the example live config pair
 ```
 
-## Next Build Milestones
+Windows-only helpers: `npm run audit:full` (runs everything above and skips firmware when no ARM toolchain is present), `npm run smoke:stack`, `npm run mqtt:mosquitto:check`.
 
-1. Add hardware-in-the-loop coverage for live CAN, inverter, and modem paths before field deployment.
-2. Extend overlay adapters from the normalized `bms_adapter` seam into vendor-specific integrations.
-3. Add secure provisioning, OTA updates, and commissioning workflows.
-4. Add production certificate handling and secret injection for MQTT/cloud deployment.
-5. Move from local smoke validation to site-specific commissioning checklists and rollback playbooks.
+Firmware host tests (CTest, the same code the images link):
+
+```sh
+cmake -S firmware/clusterstore-firmware -B build/fw -G Ninja -DCS_BUILD_TESTS=ON
+cmake --build build/fw && ctest --test-dir build/fw --output-on-failure
+```
+
+ARM images: `npm run firmware:build:arm` (PowerShell), or see the `firmware-arm` CI job.
+
+Daemons (after `npm run build`): `npm run start:ems`, `npm run start:bridge`. Example configs are in `services/*/config/example.*.json`.
+
+## Layout
+
+```text
+packages/contracts/          shared types, CAN/MQTT codecs, command validation and signing input
+services/cluster-ems/        site controller loop, fault manager, adapters (Modbus TCP, CAN shim, watchdog)
+services/utilitycore-bridge/ MQTT uplink, command intake (signed commands), telemetry buffer
+firmware/node-firmware/      portable node controller (C): state machine, contactors, boot control, journal
+firmware/clusterstore-firmware/  STM32G474 BSP, images, CTest host tests
+docs/                        status.md (authoritative), adr/, later.md, specs; archive/ holds superseded docs
+```
+
+## Documentation
+
+- [docs/status.md](docs/status.md): the single status tracker, with capability maturity and milestones
+- [docs/adr/](docs/adr/): architecture decisions
+- [docs/later.md](docs/later.md): good ideas deliberately deferred
+- [docs/system-analysis-2026-12-22.md](docs/system-analysis-2026-12-22.md): the full repository analysis behind the current plan
+- [docs/operations-runbook.md](docs/operations-runbook.md), [docs/deployment-guide.md](docs/deployment-guide.md): controller-stack operations (pre-Observe)
