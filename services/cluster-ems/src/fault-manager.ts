@@ -29,11 +29,31 @@ export class FaultManager {
     clusterId: string,
     timestamp: string,
     nodes: NodeStatusFrame[],
-    supervisionTimeoutMs: number
+    supervisionTimeoutMs: number,
+    options: {
+      /** Site-level incidents (e.g. equipment link loss) observed this cycle. */
+      siteFaults?: ClusterFaultRecord[];
+      /**
+       * The node bus could not be read: losing visibility is not evidence that
+       * node incidents cleared, so keep them open.
+       */
+      nodesUnavailable?: boolean;
+    } = {}
   ): FaultEvaluation {
     const observed = new Map<string, ClusterFaultRecord>();
     const alerts: ClusterAlert[] = [];
     const isolatedNodeIds = new Set<string>();
+
+    for (const fault of options.siteFaults ?? []) {
+      observed.set(fault.incidentKey, fault);
+    }
+    if (options.nodesUnavailable) {
+      for (const [key, incident] of this.activeIncidents) {
+        if (incident.record.source === "node") {
+          observed.set(key, incident.record);
+        }
+      }
+    }
 
     for (const node of nodes) {
       if (node.heartbeatAgeMs >= supervisionTimeoutMs) {

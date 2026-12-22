@@ -186,6 +186,17 @@ async function startFakeEmsApiServer() {
   };
 }
 
+async function waitFor(condition, { timeoutMs = 5_000, intervalMs = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`waitFor timed out after ${String(timeoutMs)} ms`);
+}
+
 test("CAN payload helpers round-trip the aligned wire contract", () => {
   const statusFrame = createNode({
     nodeAddress: 3,
@@ -705,7 +716,9 @@ test("Bridge daemon publishes telemetry over MQTT and routes remote commands to 
   try {
     await daemon.start();
     await daemon.publishCycle();
-    await sleep(75);
+    await waitFor(() =>
+      broker.messages.some((message) => message.topic === telemetryTopic("site-alpha", "cluster-01"))
+    );
 
     const publishedTelemetry = broker.messages.find(
       (message) => message.topic === telemetryTopic("site-alpha", "cluster-01")
@@ -742,7 +755,12 @@ test("Bridge daemon publishes telemetry over MQTT and routes remote commands to 
       commandsTopic("site-alpha", "cluster-01"),
       JSON.stringify(wrapCommand(now.toISOString(), command))
     );
-    await sleep(150);
+    await waitFor(
+      () =>
+        broker.messages.filter(
+          (message) => message.topic === commandAckTopic("site-alpha", "cluster-01")
+        ).length >= 2
+    );
 
     assert.equal(emsApi.receivedCommands.length, 1);
     assert.equal(emsApi.receivedCommands[0].id, "cmd-live-001");
@@ -1089,25 +1107,17 @@ test("Daemon config loaders resolve environment placeholders and numeric overrid
   }
 });
 
-test("EMS watchdog triggers fail-safe when runCycle throws an unhandled exception", async () => {
+test("EMS watchdog triggers fail-safe when the control logic throws", async () => {
   const runtime = createEmsRuntime();
-  const originalRead = runtime.inverter.readState.bind(runtime.inverter);
-  runtime.inverter.readState = async () => {
-    throw new Error("Inverter bus fault");
+  runtime.controller.buildTelemetry = () => {
+    throw new TypeError("controller logic bug");
   };
 
-  try {
-    await runtime.controller.runCycle();
-    assert.fail("Expected runCycle to throw");
-  } catch (error) {
-    assert.match(error.message, /Inverter bus fault/);
-  }
-
+  await assert.rejects(() => runtime.controller.runCycle(), /controller logic bug/);
   assert.equal(runtime.watchdog.failSafeReasons.length, 1);
-  assert.match(runtime.watchdog.failSafeReasons[0], /Inverter bus fault/);
+  assert.match(runtime.watchdog.failSafeReasons[0], /controller logic bug/);
+  assert.equal(runtime.watchdog.kickCount, 0);
   assert.ok(runtime.journal.events.some((event) => event.kind === "ems.fail_safe"));
-
-  runtime.inverter.readState = originalRead;
 });
 
 test("Bridge replays all buffered messages in order when LTE recovers after outage", async () => {
@@ -1227,34 +1237,167 @@ test("EMS kicks the watchdog only after a fully successful cycle", async () => {
   await runtime.controller.runCycle();
   assert.equal(runtime.watchdog.kickCount, 1);
 
-  runtime.canBus.writeCommands = async () => {
-    throw new Error("CAN write failed late in the cycle");
+  runtime.hmi.render = async () => {
+    throw new Error("HMI render failed late in the cycle");
   };
-  await assert.rejects(() => runtime.controller.runCycle(), /CAN write failed/);
+  await assert.rejects(() => runtime.controller.runCycle(), /HMI render failed/);
   assert.equal(runtime.watchdog.kickCount, 1, "A failed cycle must not kick the watchdog");
 });
 
-test("EMS latches fail-safe and stops kicking after consecutive cycle failures", async () => {
+test("EMS latches fail-safe and stops kicking after consecutive control-logic failures", async () => {
   const runtime = createEmsRuntime();
-  const originalRead = runtime.inverter.readState.bind(runtime.inverter);
-  runtime.inverter.readState = async () => {
-    throw new Error("Modbus link down");
+  const originalBuild = runtime.controller.buildTelemetry;
+  runtime.controller.buildTelemetry = () => {
+    throw new TypeError("controller logic bug");
   };
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    await assert.rejects(() => runtime.controller.runCycle(), /Modbus link down/);
+    await assert.rejects(() => runtime.controller.runCycle(), /controller logic bug/);
     runtime.clock.advanceMs(1_000);
   }
   assert.equal(runtime.watchdog.kickCount, 0);
   assert.ok(runtime.journal.events.some((event) => event.kind === "ems.fail_safe_latched"));
 
-  runtime.inverter.readState = originalRead;
+  delete runtime.controller.buildTelemetry;
+  assert.equal(runtime.controller.buildTelemetry, originalBuild);
   await runtime.controller.runCycle();
   assert.equal(
     runtime.watchdog.kickCount,
     0,
     "Once latched, the EMS must not resume kicking until the process restarts"
   );
+});
+
+test("Lost inverter link drives the safe state and keeps kicking: no reboot loop", async () => {
+  const runtime = createEmsRuntime();
+  const ready = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(ready.clusterMode, "normal_dispatch");
+  const kicksBefore = runtime.watchdog.kickCount;
+  const holdOpenBefore = runtime.inverter.holdOpenCount;
+
+  const originalRead = runtime.inverter.readState.bind(runtime.inverter);
+  runtime.inverter.readState = async () => {
+    throw new Error("Modbus link down");
+  };
+
+  for (let cycle = 0; cycle < 6; cycle += 1) {
+    runtime.clock.advanceMs(1_000);
+    const telemetry = await runtime.controller.runCycle();
+    assert.equal(telemetry.clusterMode, "safe_shutdown");
+    assert.equal(telemetry.dataQuality, "stale");
+    assert.ok(
+      telemetry.activeFaults.some((fault) => fault.incidentKey === "equipment_link:inverter")
+    );
+  }
+
+  assert.equal(runtime.watchdog.kickCount, kicksBefore + 6, "Healthy controller keeps kicking");
+  assert.equal(runtime.watchdog.failSafeReasons.length, 1, "Fail-safe triggered once on entry");
+  assert.ok(runtime.inverter.holdOpenCount > holdOpenBefore, "Inverter asked to hold the bus open");
+  assert.ok(
+    runtime.canBus.commandHistory.at(-1).every((command) => command.contactorCommandClosed === false),
+    "All node contactors commanded open"
+  );
+  assert.equal(
+    runtime.journal.events.filter((event) => event.kind === "ems.equipment_link_fault").length,
+    1
+  );
+  assert.ok(!runtime.journal.events.some((event) => event.kind === "ems.fail_safe_latched"));
+
+  runtime.inverter.readState = originalRead;
+  runtime.clock.advanceMs(1_000);
+  const recovering = await runtime.controller.runCycle();
+  assert.equal(recovering.clusterMode, "startup_equalization", "Startup re-runs after link recovery");
+  assert.ok(
+    runtime.hmi.frames.at(-1).alerts.some(
+      (alert) => alert.incidentKey === "equipment_link:inverter" && alert.state === "cleared"
+    )
+  );
+  const resumed = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(resumed.clusterMode, "normal_dispatch");
+});
+
+test("Node-bus write failure is an external fault, not a controller failure", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  const kicksBefore = runtime.watchdog.kickCount;
+  const originalWrite = runtime.canBus.writeCommands.bind(runtime.canBus);
+  let failNext = true;
+  runtime.canBus.writeCommands = async (commands) => {
+    if (failNext) {
+      failNext = false;
+      throw new Error("CAN transceiver bus-off");
+    }
+    return originalWrite(commands);
+  };
+
+  runtime.clock.advanceMs(1_000);
+  const telemetry = await runtime.controller.runCycle();
+  assert.equal(telemetry.clusterMode, "safe_shutdown");
+  assert.ok(telemetry.activeFaults.some((fault) => fault.incidentKey === "equipment_link:node_bus"));
+  assert.equal(runtime.watchdog.kickCount, kicksBefore + 1);
+});
+
+test("A remote force override is dropped on equipment link loss and never resumed", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  const ack = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "force_charge", { currentA: 8 })
+  );
+  assert.equal(ack.status, "completed");
+  assert.ok(runtime.controller.remoteOverride, "Override active before link loss");
+
+  const originalRead = runtime.inverter.readState.bind(runtime.inverter);
+  runtime.inverter.readState = async () => {
+    throw new Error("Modbus link down");
+  };
+  runtime.clock.advanceMs(1_000);
+  await runtime.controller.runCycle();
+  runtime.inverter.readState = originalRead;
+
+  assert.equal(runtime.controller.remoteOverride, undefined, "Override cleared on link loss");
+  const resumed = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(resumed.clusterMode, "normal_dispatch");
+  assert.equal(runtime.controller.remoteOverride, undefined, "Override not restored on recovery");
+});
+
+test("A hung control cycle stops the kick and the daemon refuses an overlapping cycle", async () => {
+  const runtime = createEmsRuntime();
+  runtime.hmi.render = () => new Promise(() => {});
+  void runtime.controller.runCycle();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(runtime.watchdog.kickCount, 0, "No kick while the cycle is hung");
+
+  const daemon = new ClusterEmsDaemon({
+    config: createDefaultConfig(),
+    cycle: { intervalMs: 30_000, runOnStart: false },
+    http: { host: "127.0.0.1", port: 0 },
+    canBus: { kind: "state-file", statusesPath: "unused", diagnosticsPath: "unused", commandsPath: "unused" },
+    inverter: { kind: "state-file", statePath: "unused", setpointPath: "unused" },
+    hmi: { kind: "file", snapshotPath: "unused" },
+    watchdog: { kind: "file", heartbeatPath: "unused" },
+    journal: { kind: "jsonl-file", path: "unused" }
+  });
+  let releaseHungCycle;
+  let calls = 0;
+  daemon.controller = {
+    runCycle: () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        releaseHungCycle = resolve;
+      });
+    }
+  };
+  await daemon.start();
+  try {
+    const hung = daemon.runCycle();
+    const response = await fetch(`${daemon.snapshotState().httpAddress}/run-cycle`, { method: "POST" });
+    assert.equal(response.status, 409);
+    assert.equal(calls, 1, "Second cycle must not start beside the hung one");
+    releaseHungCycle({});
+    await hung;
+  } finally {
+    await daemon.stop();
+  }
 });
 
 test("clear_fault_latch re-arms startup after a timed-out startup", async () => {

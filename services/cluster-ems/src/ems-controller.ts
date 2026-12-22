@@ -5,6 +5,7 @@ import type {
   CommandAcknowledgement,
   DispatchAllocation,
   DispatchStrategy,
+  ClusterFaultRecord,
   GridInverterState,
   InverterSetpoint,
   NodeCommandFrame,
@@ -20,6 +21,63 @@ import type { HmiPort } from "./adapters/hmi.ts";
 import type { OperationalJournalPort } from "./adapters/journal.ts";
 import type { GridInverterPort } from "./adapters/modbus.ts";
 import type { WatchdogPort } from "./adapters/watchdog.ts";
+
+type EquipmentLink = "node_bus" | "inverter";
+
+class EquipmentIoError extends Error {
+  public readonly source: EquipmentLink;
+  public constructor(source: EquipmentLink, message: string) {
+    super(message);
+    this.name = "EquipmentIoError";
+    this.source = source;
+  }
+}
+
+function describeError(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
+function equipmentLinkFault(
+  source: EquipmentLink,
+  timestamp: string,
+  detail: string
+): ClusterFaultRecord {
+  return source === "node_bus"
+    ? {
+        incidentKey: "equipment_link:node_bus",
+        code: "communication_timeout",
+        severity: "critical",
+        source: "ems",
+        firstObservedAt: timestamp,
+        lastObservedAt: timestamp,
+        message: `Node bus I/O failed: ${detail}`
+      }
+    : {
+        incidentKey: "equipment_link:inverter",
+        code: "modbus_fault",
+        severity: "critical",
+        source: "inverter",
+        firstObservedAt: timestamp,
+        lastObservedAt: timestamp,
+        message: `Inverter I/O failed: ${detail}`
+      };
+}
+
+/** Used only for telemetry when the inverter has never been read; marked stale. */
+const UNKNOWN_INVERTER_STATE: GridInverterState = {
+  acInputVoltageV: 0,
+  acInputFrequencyHz: 0,
+  acOutputVoltageV: 0,
+  acOutputFrequencyHz: 0,
+  acOutputLoadW: 0,
+  dcBusVoltageV: 0,
+  gridAvailable: false,
+  solarGenerationW: 0,
+  availableChargeCurrentA: 0,
+  requestedDischargeCurrentA: 0,
+  exportAllowed: false,
+  tariffBand: "unavailable"
+};
 
 export interface ClockPort {
   now(): Date;
@@ -76,6 +134,8 @@ export class ClusterEmsController {
   private failSafeLatched = false;
   private commandSequence = 0;
   private lastAcceptedRemoteSequence = 0;
+  private lastInverterState?: GridInverterState;
+  private lastNodes?: NodeStatusFrame[];
   private lastGoodAggregateSnapshot?:
     | {
         aggregateSocPct: number;
@@ -94,10 +154,27 @@ export class ClusterEmsController {
     const timestamp = this.dependencies.clock.now().toISOString();
 
     try {
-      const [nodes, inverterState] = await Promise.all([
+      // Equipment I/O failures are external faults, not controller faults: a
+      // controller that notices a lost inverter or node-bus link and drives
+      // the commissioned safe state is healthy and must keep kicking the
+      // watchdog, otherwise a field wiring fault becomes a reboot loop.
+      const [nodesResult, inverterResult] = await Promise.allSettled([
         this.dependencies.canBus.readStatuses(),
         this.dependencies.inverter.readState()
       ]);
+      const linkFaults = this.equipmentLinkFaults(timestamp, nodesResult, inverterResult);
+      if (linkFaults.length > 0) {
+        return await this.runEquipmentSafeCycle(
+          timestamp,
+          nodesResult.status === "fulfilled" ? nodesResult.value : undefined,
+          inverterResult.status === "fulfilled" ? inverterResult.value : undefined,
+          linkFaults
+        );
+      }
+      const nodes = (nodesResult as PromiseFulfilledResult<NodeStatusFrame[]>).value;
+      const inverterState = (inverterResult as PromiseFulfilledResult<GridInverterState>).value;
+      this.lastInverterState = inverterState;
+      this.lastNodes = nodes;
 
       const faultState = this.faultManager.evaluate(
         this.dependencies.config.siteId,
@@ -108,7 +185,7 @@ export class ClusterEmsController {
       );
 
       for (const nodeId of faultState.isolatedNodeIds) {
-        await this.dependencies.canBus.isolateNode(nodeId);
+        await this.equipmentIo("node_bus", () => this.dependencies.canBus.isolateNode(nodeId));
       }
 
       const commandSequence = this.nextCommandSequence();
@@ -132,7 +209,7 @@ export class ClusterEmsController {
           supervisionTimeoutMs: this.dependencies.config.supervisionTimeoutMs,
           commandSequence
         }));
-        await this.dependencies.inverter.holdOpenBus();
+        await this.equipmentIo("inverter", () => this.dependencies.inverter.holdOpenBus());
       } else if (!this.startupCompleted) {
         const startupPlan = this.startupSequencer.step(
           timestamp,
@@ -149,11 +226,12 @@ export class ClusterEmsController {
         combinedFaults.push(...startupPlan.activeFaults);
 
         if (startupPlan.inverterAction === "precharge" && startupPlan.inverterPrechargeTargetV) {
-          await this.dependencies.inverter.prechargeDcBus(
-            startupPlan.inverterPrechargeTargetV
+          const targetV = startupPlan.inverterPrechargeTargetV;
+          await this.equipmentIo("inverter", () =>
+            this.dependencies.inverter.prechargeDcBus(targetV)
           );
         } else if (startupPlan.inverterAction === "hold_open") {
-          await this.dependencies.inverter.holdOpenBus();
+          await this.equipmentIo("inverter", () => this.dependencies.inverter.holdOpenBus());
         }
 
         if (startupPlan.ready) {
@@ -169,12 +247,15 @@ export class ClusterEmsController {
           this.dependencies.config.supervisionTimeoutMs,
           commandSequence
         );
-        await this.dependencies.inverter.writeSetpoint(
-          this.toInverterSetpoint(dispatchAllocations)
+        const setpoint = this.toInverterSetpoint(dispatchAllocations);
+        await this.equipmentIo("inverter", () =>
+          this.dependencies.inverter.writeSetpoint(setpoint)
         );
       }
 
-      await this.dependencies.canBus.writeCommands(nodeCommands);
+      await this.equipmentIo("node_bus", () =>
+        this.dependencies.canBus.writeCommands(nodeCommands)
+      );
       await this.recordAlerts(combinedAlerts);
 
       const telemetry = this.buildTelemetry(
@@ -198,6 +279,16 @@ export class ClusterEmsController {
       }
       return telemetry;
     } catch (error) {
+      if (error instanceof EquipmentIoError) {
+        // A write to equipment failed mid-cycle: external fault, safe state,
+        // controller still healthy.
+        return await this.runEquipmentSafeCycle(
+          timestamp,
+          error.source === "node_bus" ? undefined : this.lastNodes,
+          error.source === "inverter" ? undefined : this.lastInverterState,
+          [equipmentLinkFault(error.source, timestamp, error.message)]
+        );
+      }
       const message =
         error instanceof Error ? error.message : "Unknown EMS runtime failure.";
       this.consecutiveCycleFailures += 1;
@@ -228,6 +319,116 @@ export class ClusterEmsController {
       });
       throw error;
     }
+  }
+
+  private equipmentLinkFaults(
+    timestamp: string,
+    nodesResult: PromiseSettledResult<NodeStatusFrame[]>,
+    inverterResult: PromiseSettledResult<GridInverterState>
+  ): ClusterFaultRecord[] {
+    const faults: ClusterFaultRecord[] = [];
+    if (nodesResult.status === "rejected") {
+      faults.push(equipmentLinkFault("node_bus", timestamp, describeError(nodesResult.reason)));
+    }
+    if (inverterResult.status === "rejected") {
+      faults.push(equipmentLinkFault("inverter", timestamp, describeError(inverterResult.reason)));
+    }
+    return faults;
+  }
+
+  private async equipmentIo(source: EquipmentLink, action: () => Promise<void>): Promise<void> {
+    try {
+      await action();
+    } catch (error) {
+      throw new EquipmentIoError(source, describeError(error));
+    }
+  }
+
+  /**
+   * One cycle while an equipment link is down: drive the safe state on every
+   * link that still works, keep fault records, and report. Startup is re-armed
+   * so the full precharge/admission sequence runs again when links return; a
+   * remote override is dropped and never resumed after a link loss.
+   */
+  private async runEquipmentSafeCycle(
+    timestamp: string,
+    nodes: NodeStatusFrame[] | undefined,
+    inverterState: GridInverterState | undefined,
+    linkFaults: ClusterFaultRecord[]
+  ): Promise<ClusterTelemetry> {
+    const enteringSafeState = this.clusterMode !== "safe_shutdown" || this.startupCompleted;
+    this.clusterMode = "safe_shutdown";
+    this.startupCompleted = false;
+    this.startupSequencer.reset();
+    this.remoteOverride = undefined;
+
+    const faultState = this.faultManager.evaluate(
+      this.dependencies.config.siteId,
+      this.dependencies.config.clusterId,
+      timestamp,
+      nodes ?? [],
+      this.dependencies.config.supervisionTimeoutMs,
+      { siteFaults: linkFaults, nodesUnavailable: nodes === undefined }
+    );
+    const reason = linkFaults.map((fault) => fault.message).join(" ");
+
+    const bestEffort = async (action: () => Promise<void>): Promise<void> => {
+      try {
+        await action();
+      } catch {
+        // The link is already reported as faulted; nothing more to do here.
+      }
+    };
+    const commandSequence = this.nextCommandSequence();
+    const knownNodes = nodes ?? this.lastNodes ?? [];
+    await bestEffort(() =>
+      this.dependencies.canBus.writeCommands(
+        knownNodes.map((node) => ({
+          nodeAddress: node.nodeAddress,
+          nodeId: node.nodeId,
+          mode: "cluster_isolated",
+          chargeSetpointA: 0,
+          dischargeSetpointA: 0,
+          contactorCommandClosed: false,
+          allowBalancing: false,
+          supervisionTimeoutMs: this.dependencies.config.supervisionTimeoutMs,
+          commandSequence
+        }))
+      )
+    );
+    await bestEffort(() => this.dependencies.inverter.holdOpenBus());
+    if (enteringSafeState) {
+      await bestEffort(() => this.dependencies.watchdog.triggerFailSafe(reason));
+      await this.dependencies.journal.record({
+        siteId: this.dependencies.config.siteId,
+        clusterId: this.dependencies.config.clusterId,
+        timestamp,
+        kind: "ems.equipment_link_fault",
+        severity: "critical",
+        message: `Entered safe state on equipment link loss: ${reason}`,
+        metadata: { incidentKeys: linkFaults.map((fault) => fault.incidentKey) }
+      });
+    }
+    await this.recordAlerts(faultState.alerts);
+
+    const telemetry = this.buildTelemetry(
+      timestamp,
+      nodes ?? [],
+      inverterState ?? this.lastInverterState ?? UNKNOWN_INVERTER_STATE,
+      faultState.activeFaults,
+      undefined,
+      true
+    );
+    this.pendingAlerts.push(...faultState.alerts);
+    this.lastTelemetry = telemetry;
+    await this.dependencies.hmi.render(telemetry, faultState.alerts);
+
+    // The control loop itself ran correctly: keep the watchdog fed.
+    this.consecutiveCycleFailures = 0;
+    if (!this.failSafeLatched) {
+      await this.dependencies.watchdog.kick();
+    }
+    return telemetry;
   }
 
   public async getSnapshot(): Promise<ClusterTelemetry> {
@@ -579,7 +780,8 @@ export class ClusterEmsController {
     nodes: NodeStatusFrame[],
     inverterState: GridInverterState,
     activeFaults: ClusterTelemetry["activeFaults"],
-    startupStatus?: ClusterTelemetry["startupStatus"]
+    startupStatus?: ClusterTelemetry["startupStatus"],
+    equipmentDataMissing = false
   ): ClusterTelemetry {
     const freshNodes = nodes.filter(
       (node) => node.heartbeatAgeMs < this.dependencies.config.supervisionTimeoutMs
@@ -649,7 +851,7 @@ export class ClusterEmsController {
     this.cumulativeEnergyOutKwh += (dischargePowerW / 1_000) * hoursPerCycle;
 
     const dataQuality =
-      staleNodes.length > 0
+      equipmentDataMissing || staleNodes.length > 0
         ? "stale"
         : activeFaults.length > 0 || hasPowerMismatch
           ? "degraded"

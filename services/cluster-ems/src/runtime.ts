@@ -1032,6 +1032,13 @@ class FileHmiPort implements HmiPort {
   }
 }
 
+export class CycleInFlightError extends Error {
+  public constructor() {
+    super("A control cycle is already in progress.");
+    this.name = "CycleInFlightError";
+  }
+}
+
 class FileWatchdogPort implements WatchdogPort {
   private readonly config: FileWatchdogConfig;
 
@@ -1248,6 +1255,11 @@ export class ClusterEmsDaemon {
   }
 
   public async runCycle(): Promise<ClusterTelemetry> {
+    if (this.cycleInFlight) {
+      // Never run a second cycle beside a hung one: its watchdog kick would
+      // hide the hang from the hardware watchdog.
+      throw new CycleInFlightError();
+    }
     this.state.lastCycleAt = this.clock.now().toISOString();
     this.cycleInFlight = true;
     try {
@@ -1316,7 +1328,15 @@ export class ClusterEmsDaemon {
       }
 
       if (method === "POST" && url.pathname === "/run-cycle") {
-        writeJsonResponse(response, 200, await this.runCycle());
+        try {
+          writeJsonResponse(response, 200, await this.runCycle());
+        } catch (error) {
+          if (error instanceof CycleInFlightError) {
+            writeJsonResponse(response, 409, { error: error.message });
+            return;
+          }
+          throw error;
+        }
         return;
       }
 
