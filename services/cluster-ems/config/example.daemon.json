@@ -44,6 +44,12 @@
         "clear_fault_latch": [
           "service",
           "technician"
+        ],
+        "acknowledge_alarm": [
+          "operator",
+          "technician",
+          "service",
+          "fleet_controller"
         ]
       }
     }

@@ -6,7 +6,7 @@ import {
   selectBootSlot,
   SLOT_A,
   SLOT_B
-} from "./support/firmware-binding-runtime.mjs";
+} from "./support/reference-model-runtime.mjs";
 
 const testCases = [];
 
