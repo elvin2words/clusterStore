@@ -32,40 +32,6 @@ target_include_directories(cs_cluster_platform
         "${CMAKE_CURRENT_SOURCE_DIR}/lib/cluster_platform"
 )
 
-add_library(cs_crc32 STATIC
-    lib/boot_control/cs_crc32.c
-)
-target_include_directories(cs_crc32
-    PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/lib/boot_control"
-)
-
-add_library(cs_boot_control STATIC
-    lib/boot_control/cs_boot_control.c
-)
-target_include_directories(cs_boot_control
-    PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/lib/boot_control"
-)
-target_link_libraries(cs_boot_control
-    PUBLIC
-        cs_cluster_platform
-        cs_crc32
-)
-
-add_library(cs_journal STATIC
-    lib/journal/cs_journal.c
-)
-target_include_directories(cs_journal
-    PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/lib/journal"
-)
-target_link_libraries(cs_journal
-    PUBLIC
-        cs_cluster_platform
-        cs_crc32
-)
-
 if(CS_BUILD_STM32G474_BSP OR CS_BUILD_TESTS OR CS_BUILD_CAN_BENCH_APP OR
    CS_BUILD_NATIVE_NODE_APP OR CS_BUILD_BOOTLOADER)
     add_subdirectory(bsp/stm32g474)

@@ -41,19 +41,19 @@ clusterstore-firmware/
 |-- VERSION
 |-- cmake/
 |-- lib/
-|   |-- boot_control/
-|   |-- cluster_platform/
-|   `-- journal/
+|   `-- cluster_platform/
+|-- bsp/stm32g474/
+|-- app/
+|-- boot/
 `-- tests/
     `-- fixtures/
 ```
 
 ## What Exists Today
 
-- `lib/boot_control/`: portable boot control block logic, CRC32, dual-copy BCB persistence, and signature-ready image header definitions.
-- `lib/journal/`: double-buffered journal metadata and fixed-record flash journal handling.
-- `lib/cluster_platform/`: portable vtable seam for flash, CAN, time, and logging.
-- `tests/`: host-side unit tests plus a 2 KB granularity flash simulator.
+- `lib/cluster_platform/`: portable vtable seam for flash, CAN, time, and logging used by the BSP.
+- `../node-firmware/`: the boot control, persistent state, event journal, CRC32, CAN codec and node controller that are linked into the STM32 images. This is the single implementation; the earlier duplicate `lib/boot_control` and `lib/journal` modules were removed in favour of it.
+- `tests/`: host-side CTest suites for the node-firmware runtime (boot control, persistent state incl. corrupted-copy recovery, event journal wrap-around, CRC32), the platform seam and the no-HAL BSP, plus flash/platform simulators.
 - `app/`: a CAN-only bench image, a native node runtime wrapper around the controller layer, linker scripts, and shared board defaults.
 - `boot/`: a real bootloader image entry point wired to the dual-slot boot runtime.
 
@@ -86,14 +86,11 @@ These are exposed through CMake options:
 
 ## Current Validation Status
 
-- `scripts/check-firmware-env.ps1` is green on Windows with the `C:\tools` ARM and MinGW toolchains.
-- The portable C layer and no-HAL BSP path host-build and pass `4/4` CTest cases under `build/host-mingw`.
-- `npm run test:firmware-binding`, `npm run test:overlay-adapter`, `npm run check`, and `npm test` all pass in this workspace.
+- Host CTest (`-DCS_BUILD_TESTS=ON`) runs in CI on every push (`.github/workflows/ci.yml`, job `firmware-host`), and the ARM HAL images are built in CI (job `firmware-arm`).
+- `npm run test:reference-model` exercises a JavaScript reference model of the boot/persistence rules. It is not a test of the C code; CTest is.
 
 ## Known Gaps
 
-- The portable `lib/boot_control`, `lib/journal`, and `lib/cluster_platform` modules are now validated on host, but the native STM32 image targets still bridge through the older `firmware/node-firmware` runtime stack rather than consuming those new modules directly.
-- The HAL-backed ARM build is currently blocked only by the missing STM32Cube G4 `Drivers/` tree under `bsp/stm32g474/cube_generated/Drivers/`.
 - The FDCAN IRQ callback path is now wired into the application entry points, but board defaults still use polling until the first hardware bring-up proves the interrupt-driven path.
 - There is still no HIL execution or real NUCLEO bring-up in this repository state.
 

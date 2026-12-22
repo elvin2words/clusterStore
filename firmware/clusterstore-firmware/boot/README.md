@@ -11,4 +11,4 @@ The runtime is intentionally transport-free: OTA download still happens in the a
 
 Current limitation:
 
-- `cs_bootloader_g474` still uses the older `firmware/node-firmware` boot-control and persistent-state implementation. The newer portable `lib/boot_control` module is host-validated but not yet the bootloader path that runs on STM32.
+- `cs_bootloader_g474` uses the `firmware/node-firmware` boot-control and persistent-state implementation, which is the same code covered by the host CTest suites.
