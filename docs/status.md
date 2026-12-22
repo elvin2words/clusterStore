@@ -244,5 +244,9 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 - **Wrong:** "software dispatch implies physical dispatch" (ADR 0001).
 - **Wrong:** "zero runtime dependencies justifies a hand-written MQTT client". Replaced by mqtt.js in M2.
 - **Wrong (found in M4):** the uplink spread `{...defaults, ...options}`, so an explicit `undefined` (no `uplink` config section) set `maxInFlight` to `undefined` and nothing was ever sent. A permissive `read()` hid it. Fixed with per-field defaults; `read()` now rejects a bad limit.
+- **Wrong (found in PR review, 2026-12-22):** three Observe bugs, each now covered by a regression test that fails on the old code.
+  - If the broker was unreachable at boot, the uplink never retried its ack subscription, so nothing uploaded until a restart. It now retries from the pump with a backoff.
+  - Any loaded low-voltage dip was treated as the empty point, even if discharge continued, which could turn about 7 Ah of a 100 Ah battery into a "full" capacity estimate. Only a confirmed cutoff now counts: the latest loaded low reading, then the load drops within 10 minutes.
+  - An expired full-charge reference kept every later sample in memory. It now pins samples only while an open outage still needs it.
 - **Weak:** Observe must stay powered during outages, or every outage is also an observer outage. On site it must be on the battery-backed circuit or have its own UPS. This is a pilot wiring question.
 - **Wrong:** "PUBACK only after the handler finishes". Under mqtt.js that deadlocks any handler that publishes; the application-level ack is the receipt.
