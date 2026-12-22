@@ -23,7 +23,8 @@
     "start": "node dist/services/utilitycore-bridge/src/daemon.js --config config/example.daemon.json"
   },
   "dependencies": {
+    "@clusterstore/cluster-ems": "0.1.0",
     "@clusterstore/contracts": "0.1.0",
-    "@clusterstore/cluster-ems": "0.1.0"
+    "mqtt": "5.18.1"
   }
 }
