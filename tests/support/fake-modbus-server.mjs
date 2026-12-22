@@ -27,6 +27,8 @@ export class FakeModbusServer {
       ])
     );
     this.writeLog = [];
+    /** Every function code received, in order (used to prove Observe never writes). */
+    this.functionCodes = [];
     this.server = net.createServer((socket) => {
       let pending = Buffer.alloc(0);
       socket.on("data", (chunk) => {
@@ -76,11 +78,12 @@ export class FakeModbusServer {
     const transactionId = frame.readUInt16BE(0);
     const unitId = frame.readUInt8(6);
     const functionCode = frame.readUInt8(7);
-    if (functionCode === 0x03) {
+    this.functionCodes.push(functionCode);
+    if (functionCode === 0x03 || functionCode === 0x04) {
       const startAddress = frame.readUInt16BE(8);
       const count = frame.readUInt16BE(10);
       const payload = Buffer.alloc(2 + count * 2);
-      payload.writeUInt8(0x03, 0);
+      payload.writeUInt8(functionCode, 0);
       payload.writeUInt8(count * 2, 1);
       for (let index = 0; index < count; index += 1) {
         payload.writeUInt16BE(

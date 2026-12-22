@@ -29,7 +29,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 |---|---|---|
 | M0 Establish the truth | Done (CI defined, not yet run) | See §M0 |
 | M1 Capability-aware assets | Done | See §M1 |
-| M2 ClusterStore Observe runtime | Not started | |
+| M2 ClusterStore Observe runtime | Done (host-tested; no hardware) | See §M2 |
 | M3 Outage intelligence | Not started | |
 | M4 Battery Proof | Not started | |
 
@@ -49,6 +49,35 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 - `npm test`: 37/37, including 6 capability tests. Example configs declare the native nodes as `dc_parallel_member` / `switchable` with validation basis `none`, and live-readiness warns about that.
 - Behaviour that changed: per-node setpoints to non-dispatchable nodes (physically invalid, ADR 0001), and commands to undeclared nodes (an unsafe default). Test fixtures declare *simulated* converter-interfaced nodes, so allocator tests stay meaningful.
 
+### M2 — evidence (2026-12-22)
+
+- `services/observe` is a new workspace: a read-only runtime profile, sources, a crash-safe log, an uplink and the local page. `npm test` now runs `tests/all.test.mjs` (37) and `tests/observe.test.mjs` (15): 52/52 pass, exit 0, on two consecutive runs.
+- **No command path, enforced in structure:**
+  - The config validator rejects `remoteCommands`, `commands`, `authorizer`, `commandLedger`, `emsApi`, `dispatch` and `setpoints`.
+  - The only MQTT subscription is the ingest-ack topic; a test asserts no subscriber exists on any command topic.
+  - The HTTP API is GET-only (POST, PUT, PATCH and DELETE return 405).
+  - A method audit finds no write, send, set, command, isolate, force, dispatch or transmit method on any source, client or decoder.
+- **Modbus:** `ReadOnlyModbusTcpClient` reuses the EMS transport and whitelists function codes 0x03 and 0x04. A test against the fake server shows only 0x03 and 0x04 ever reach the wire, and that 0x06 and 0x10 are refused before sending.
+- **Listen-only interfaces (designed and host-tested, no hardware driver):**
+  - CAN: `ListenOnlyCanInterface` has no send method. A test fixture offering `send()` is never called.
+  - Modbus RTU: `ModbusRtuPassiveDecoder` reconstructs the existing master's reads by frame structure and CRC (CRC16 check value 0x4B37). Writes and noise are skipped. The RTU source mode must be `passive-tap`; anything else is refused (single-master bus).
+- **Log:**
+  - Segmented JSONL, each line CRC32-checked, fsync on every append.
+  - A torn or corrupt tail is truncated on open, and sequence numbers are never reused.
+  - Bounded by `maxTotalBytes`. Every eviction is recorded with the count of unacknowledged records and running totals that survive restarts.
+  - Gap markers cover a source error, a late sample and the observer being offline.
+- **Process kill:** a child process appends until killed with SIGKILL, over 3 rounds. Every append the child had acknowledged was present after reopen.
+- **Uplink:**
+  - mqtt.js QoS 1, event id `<deviceId>:<seq>`.
+  - The cursor advances only on the application-level ingest ack `{ackedThroughSeq}`, which `ReferenceIngestReceiver` publishes only after persisting. A broker PUBACK is explicitly not treated as delivery.
+  - Backpressure through `maxInFlight`; a resend follows an ack timeout.
+- **Delivery tests:**
+  - Broker outage: records keep logging and every seq is accounted for after the broker returns; the cursor is durable.
+  - Duplicate delivery: lost acks cause resends, and the receiver stores each record once.
+  - Forged ack: an ack beyond the device's own head is capped at that head.
+- **Offline page:** `/` is self-contained (no external assets). It shows power flow, outage state, hours remaining (or "insufficient evidence"), data quality and alarms, and carries a SIMULATED banner.
+- **mTLS and TLS:** the client certificate and key are configured through mqtt.js, but **not tested against a TLS broker**.
+
 ## Capability register
 
 ### Controller stack (pre-Observe; kept, active control deferred)
@@ -67,10 +96,23 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | CAN node bus | simulated | JSON file/command shim only, no SocketCAN driver |
 | Modbus RTU | designed | TCP only |
 | Bridge: signed commands (Ed25519), validate before the idempotency ledger | host-tested | |
-| Bridge MQTT (in-house client, QoS1, LWT, mTLS config, reconnect) | host-tested against a fake broker | To be replaced by a maintained library (M2) |
+| MQTT client (mqtt.js 5.18.1; QoS1, LWT, mTLS config, backoff) | host-tested against a fake broker | TLS/mTLS path untested; inbound PUBACK on receipt (app-level ack is authoritative) |
 | Telemetry buffer | host-tested | Unbounded JSON file; replaced in M2 |
 | EMS state persistence across restart | designed | Not implemented |
 | Energy counters | implemented | Integrate over the configured interval, not the measured elapsed time; fixed in Observe |
+
+### ClusterStore Observe
+
+| Capability | Label | Notes |
+|---|---|---|
+| Read-only runtime profile (no command path) | host-tested | |
+| Modbus TCP read-only source | host-tested against a fake server | **No vendor register map validated**; maps carry a `registerMapProvenance` |
+| Recorded-data replay source | host-tested | |
+| Listen-only CAN source | designed + host-tested decoder | No driver; listen-only controller mode must be confirmed per adapter |
+| Modbus RTU passive tap | designed + host-tested decoder | No serial driver; only registers the existing master polls are visible |
+| Crash-safe bounded log, gap markers | host-tested (incl. SIGKILL) | Power-loss behaviour on target storage (SD/eMMC) not tested |
+| Uplink with application-level ingest ack | host-tested | UtilityCore ingest service does not exist yet; reference receiver only |
+| Local offline page | host-tested (served, content checked) | Not usability-tested with an operator |
 
 ### Firmware (STM32G474 native node)
 
@@ -91,4 +133,5 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 ## Known wrong or weak assumptions
 
 - **Wrong:** "software dispatch implies physical dispatch" (ADR 0001).
-- **Wrong:** "zero runtime dependencies justifies a hand-written MQTT client". It is being replaced in M2.
+- **Wrong:** "zero runtime dependencies justifies a hand-written MQTT client". Replaced by mqtt.js in M2.
+- **Wrong:** "PUBACK only after the handler finishes". Under mqtt.js that deadlocks any handler that publishes; the application-level ack is the receipt.
