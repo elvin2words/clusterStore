@@ -72,6 +72,8 @@ export class ClusterEmsController {
   private readonly faultManager = new FaultManager();
   private readonly startupSequencer: StartupSequencer;
   private startupCompleted = false;
+  private consecutiveCycleFailures = 0;
+  private failSafeLatched = false;
   private commandSequence = 0;
   private lastAcceptedRemoteSequence = 0;
   private lastGoodAggregateSnapshot?:
@@ -92,8 +94,6 @@ export class ClusterEmsController {
     const timestamp = this.dependencies.clock.now().toISOString();
 
     try {
-      await this.dependencies.watchdog.kick();
-
       const [nodes, inverterState] = await Promise.all([
         this.dependencies.canBus.readStatuses(),
         this.dependencies.inverter.readState()
@@ -189,10 +189,31 @@ export class ClusterEmsController {
       this.lastTelemetry = telemetry;
 
       await this.dependencies.hmi.render(telemetry, combinedAlerts);
+
+      // Kick the hardware watchdog only after the whole cycle succeeded, so a
+      // controller that fails every cycle stops kicking and gets reset.
+      this.consecutiveCycleFailures = 0;
+      if (!this.failSafeLatched) {
+        await this.dependencies.watchdog.kick();
+      }
       return telemetry;
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unknown EMS runtime failure.";
+      this.consecutiveCycleFailures += 1;
+      const threshold = this.dependencies.config.maxConsecutiveCycleFailures ?? 3;
+      if (!this.failSafeLatched && this.consecutiveCycleFailures >= threshold) {
+        this.failSafeLatched = true;
+        await this.dependencies.journal.record({
+          siteId: this.dependencies.config.siteId,
+          clusterId: this.dependencies.config.clusterId,
+          timestamp,
+          kind: "ems.fail_safe_latched",
+          severity: "critical",
+          message: `Watchdog kicking stopped after ${String(this.consecutiveCycleFailures)} consecutive failed cycles.`,
+          metadata: { lastError: message }
+        });
+      }
       await this.dependencies.watchdog.triggerFailSafe(message);
       await this.dependencies.journal.record({
         siteId: this.dependencies.config.siteId,
@@ -282,12 +303,47 @@ export class ClusterEmsController {
             "Cannot clear latched faults while active incidents remain."
           );
         }
+        // The latched state in the EMS is a failed startup (safe_shutdown).
+        // Clearing it re-arms the startup sequencer so the next cycle re-runs
+        // the full precharge / admission / balancing sequence.
+        if (!this.startupCompleted) {
+          this.startupSequencer.reset();
+          this.clusterMode = "startup_equalization";
+        }
+        break;
+      }
+      case "acknowledge_alarm": {
+        const requestedKeys = Array.isArray(command.payload.incidentKeys)
+          ? (command.payload.incidentKeys as unknown[]).filter(
+              (key): key is string => typeof key === "string" && key.length > 0
+            )
+          : undefined;
+        const result = this.faultManager.acknowledge(
+          this.dependencies.config.siteId,
+          this.dependencies.config.clusterId,
+          timestamp,
+          command.requestedBy,
+          requestedKeys
+        );
+        if (requestedKeys && requestedKeys.length > 0 && result.unknownKeys.length === requestedKeys.length) {
+          return makeCommandAck(
+            command,
+            "rejected",
+            timestamp,
+            this.clusterMode,
+            `No active incident matches: ${result.unknownKeys.join(", ")}.`
+          );
+        }
+        this.pendingAlerts.push(...result.alerts);
+        await this.recordAlerts(result.alerts);
         break;
       }
       case "force_charge":
       case "force_discharge": {
         const currentA = Number(command.payload.currentA ?? 0);
-        this.dispatchStrategy = "equal_current";
+        // The override itself always allocates equal current (see planDispatch);
+        // the configured dispatch strategy is left untouched so it resumes
+        // when the override expires.
         this.remoteOverride = {
           direction: command.type === "force_charge" ? "charge" : "discharge",
           currentA,
@@ -390,11 +446,19 @@ export class ClusterEmsController {
       issues.push("Command authorization scope is missing.");
     }
 
-    if (!this.startupCompleted && command.type !== "set_maintenance_mode") {
+    // Recovery and acknowledgement commands must stay available while the
+    // cluster is starting up or latched in safe shutdown, otherwise a failed
+    // startup could never be cleared remotely.
+    const recoveryCommand =
+      command.type === "set_maintenance_mode" ||
+      command.type === "clear_fault_latch" ||
+      command.type === "acknowledge_alarm";
+
+    if (!this.startupCompleted && !recoveryCommand) {
       issues.push("Remote commands are blocked until startup equalization is complete.");
     }
 
-    if (this.clusterMode === "safe_shutdown" && command.type !== "set_maintenance_mode") {
+    if (this.clusterMode === "safe_shutdown" && !recoveryCommand) {
       issues.push("Cluster is in safe shutdown and will not accept dispatch commands.");
     }
 

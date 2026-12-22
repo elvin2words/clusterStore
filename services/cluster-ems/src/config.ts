@@ -32,6 +32,12 @@ export interface ClusterEmsConfig {
   telemetryIntervalMs: number;
   supervisionTimeoutMs: number;
   defaultDispatchStrategy: DispatchStrategy;
+  /**
+   * Consecutive failed control cycles after which the EMS latches fail-safe and
+   * permanently stops kicking the hardware watchdog (until process restart).
+   * Defaults to 3.
+   */
+  maxConsecutiveCycleFailures?: number;
   startup: StartupSequencerConfig;
   remoteCommands: RemoteCommandPolicy;
 }

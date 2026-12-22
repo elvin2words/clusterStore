@@ -50,7 +50,8 @@ export function createDefaultConfig() {
         force_discharge: ["fleet_controller", "service"],
         set_dispatch_mode: ["fleet_controller", "service", "operator"],
         set_maintenance_mode: ["service", "technician"],
-        clear_fault_latch: ["service", "technician"]
+        clear_fault_latch: ["service", "technician"],
+        acknowledge_alarm: ["operator", "technician", "service", "fleet_controller"]
       }
     }
   };

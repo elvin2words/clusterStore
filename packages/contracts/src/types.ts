@@ -1,3 +1,5 @@
+import type { CommandSignature } from "./command-security.ts";
+
 export type ClusterMode =
   | "startup_equalization"
   | "normal_dispatch"
@@ -34,7 +36,8 @@ export type CommandType =
   | "force_discharge"
   | "set_dispatch_mode"
   | "set_maintenance_mode"
-  | "clear_fault_latch";
+  | "clear_fault_latch"
+  | "acknowledge_alarm";
 
 export type AuthorizationRole =
   | "operator"
@@ -147,6 +150,8 @@ export interface ClusterFaultRecord {
   firstObservedAt: string;
   lastObservedAt: string;
   message: string;
+  acknowledgedAt?: string;
+  acknowledgedBy?: string;
 }
 
 export interface StartupStatus {
@@ -238,6 +243,8 @@ export interface RemoteCommand {
   target: CommandTarget;
   authorization: CommandAuthorization;
   payload: Record<string, unknown>;
+  /** Ed25519 signature over commandSigningInput(command); see command-security.ts. */
+  signature?: CommandSignature;
 }
 
 export interface CommandAcknowledgement {

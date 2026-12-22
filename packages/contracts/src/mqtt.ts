@@ -29,6 +29,11 @@ export function commandAckTopic(siteId: string, clusterId: string): string {
   return `cluster/${siteId}/${clusterId}/cmd_ack`;
 }
 
+/** Retained bridge presence topic: "online" while connected, "offline" via last will. */
+export function statusTopic(siteId: string, clusterId: string): string {
+  return `cluster/${siteId}/${clusterId}/status`;
+}
+
 export function wrapTelemetry(
   timestamp: string,
   payload: ClusterTelemetry

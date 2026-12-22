@@ -129,5 +129,57 @@ export class FaultManager {
   public activeIncidentCount(): number {
     return this.activeIncidents.size;
   }
+
+  /**
+   * Operator acknowledgement: marks active incidents as acknowledged and emits
+   * one "acknowledged" alert per newly acknowledged incident. Acknowledging does
+   * not clear an incident; it still clears automatically once the condition is
+   * gone. Pass no keys to acknowledge every active incident.
+   */
+  public acknowledge(
+    siteId: string,
+    clusterId: string,
+    timestamp: string,
+    acknowledgedBy: string,
+    incidentKeys?: string[]
+  ): { alerts: ClusterAlert[]; unknownKeys: string[] } {
+    const keys =
+      incidentKeys && incidentKeys.length > 0
+        ? incidentKeys
+        : [...this.activeIncidents.keys()];
+    const alerts: ClusterAlert[] = [];
+    const unknownKeys: string[] = [];
+
+    for (const key of keys) {
+      const incident = this.activeIncidents.get(key);
+      if (!incident) {
+        unknownKeys.push(key);
+        continue;
+      }
+      if (incident.record.acknowledgedAt) {
+        continue;
+      }
+      incident.record = {
+        ...incident.record,
+        acknowledgedAt: timestamp,
+        acknowledgedBy
+      };
+      alerts.push({
+        id: alertId(key, "acknowledged", timestamp),
+        incidentKey: key,
+        siteId,
+        clusterId,
+        timestamp,
+        severity: incident.record.severity,
+        state: "acknowledged",
+        source: incident.record.source,
+        code: incident.record.code,
+        nodeId: incident.record.nodeId,
+        message: `Incident ${key} acknowledged by ${acknowledgedBy}.`
+      });
+    }
+
+    return { alerts, unknownKeys };
+  }
 }
 
