@@ -101,6 +101,8 @@ interface LiveOutage {
 }
 
 const HOUR_MS = 3_600_000;
+/** A loaded low-voltage reading confirms a cutoff only if the load drops within this window. */
+const CUTOFF_CONFIRM_WINDOW_MS = 10 * 60_000;
 const iso = (t: number): string => new Date(t).toISOString();
 const round = (value: number, digits = 2): number => Math.round(value * 10 ** digits) / 10 ** digits;
 
@@ -250,7 +252,13 @@ export class OutageAnalyzer {
     if (hasCurrent) {
       this.buffer.push(sample);
       const horizon = sample.t - this.validity.maxAnchorAgeS * 1000 - 2 * HOUR_MS;
-      const keepFrom = Math.min(horizon, this.fullAnchor?.t ?? horizon, this.outage?.startT ?? horizon);
+      // An expired full-charge reference pins nothing, unless the open outage
+      // started while it was still valid and its assessment will need it.
+      const anchorPin =
+        this.fullAnchor !== undefined && this.outage !== undefined && this.anchorUsableFor(this.outage.startT)
+          ? this.fullAnchor.t
+          : horizon;
+      const keepFrom = Math.min(horizon, anchorPin, this.outage?.startT ?? horizon);
       let drop = 0;
       while (drop < this.buffer.length && this.buffer[drop]!.t < keepFrom) drop += 1;
       if (drop > 0) this.buffer.splice(0, drop);
@@ -295,13 +303,17 @@ export class OutageAnalyzer {
       const outage = this.outage;
       if (sample.currentA < -activity) {
         outage.lastDischargeT = sample.t;
-        if (sample.voltageV !== undefined && sample.voltageV <= cells * this.anchors.emptyCellVoltageUnderLoad) {
-          outage.lowVoltageT = sample.t;
+        if (sample.voltageV !== undefined && outage.exhaustedT === undefined) {
+          // Only the latest run of loaded low-voltage readings counts: a dip
+          // that recovers while discharge continues is not an empty point.
+          outage.lowVoltageT =
+            sample.voltageV <= cells * this.anchors.emptyCellVoltageUnderLoad ? sample.t : undefined;
         }
       } else if (
         outage.lowVoltageT !== undefined &&
         outage.exhaustedT === undefined &&
-        Math.abs(sample.currentA) < activity
+        Math.abs(sample.currentA) < activity &&
+        sample.t - outage.lowVoltageT <= CUTOFF_CONFIRM_WINDOW_MS
       ) {
         // Load dropped right after a loaded low-voltage reading: inverter cutoff.
         outage.exhaustedT = outage.lowVoltageT;
@@ -335,6 +347,15 @@ export class OutageAnalyzer {
     this.segment = { kind, startedAt: iso(sample.t), endedAt: iso(sample.t), ah: 0, startT: sample.t, lastT: sample.t };
   }
 
+  /** A full-charge reference recorded before `outageStartT` and not too old at that moment. */
+  private anchorUsableFor(outageStartT: number): boolean {
+    return (
+      this.fullAnchor !== undefined &&
+      this.fullAnchor.t <= outageStartT &&
+      outageStartT - this.fullAnchor.t <= this.validity.maxAnchorAgeS * 1000
+    );
+  }
+
   private startOutage(sample: AnalyzerSample): void {
     this.outage = { startT: sample.t, startSeq: sample.seq, nextForecastT: sample.t, forecasts: [] };
     this.queue("outage_started", sample.t, { seq: sample.seq });
@@ -343,22 +364,21 @@ export class OutageAnalyzer {
   private endOutage(t: number, cause: "grid_returned" | "data_ended"): void {
     const outage = this.outage!;
     this.outage = undefined;
-    const fullAnchorUsable =
-      this.fullAnchor !== undefined &&
-      this.fullAnchor.t <= outage.startT &&
-      outage.startT - this.fullAnchor.t <= this.validity.maxAnchorAgeS * 1000;
+    const fullAnchorUsable = this.anchorUsableFor(outage.startT);
     const startT = fullAnchorUsable ? this.fullAnchor!.t : outage.startT;
-    const endT = outage.lowVoltageT ?? outage.lastDischargeT ?? t;
+    // Only a confirmed cutoff is an empty point; a low-voltage reading alone is not.
+    const emptyT = outage.exhaustedT;
+    const endT = emptyT ?? outage.lastDischargeT ?? t;
     const samples = this.buffer.filter((s) => s.t >= startT && s.t <= endT);
     const extra: string[] = [];
     if (!fullAnchorUsable) extra.push(this.fullAnchor ? "full_charge_reference_too_old" : "no_full_charge_reference");
-    if (outage.lowVoltageT === undefined) extra.push("no_empty_reference");
+    if (emptyT === undefined) extra.push("no_empty_reference");
     if (cause === "data_ended") extra.push("outage_still_open_when_data_ended");
     const assessment = assessCapacityWindow(
       samples,
       {
         start: fullAnchorUsable ? "full_charge_tail" : "unanchored",
-        end: outage.lowVoltageT !== undefined ? "low_voltage_cutoff" : "unanchored"
+        end: emptyT !== undefined ? "low_voltage_cutoff" : "unanchored"
       },
       this.profile,
       { draws: this.options.draws, extraReasons: extra }

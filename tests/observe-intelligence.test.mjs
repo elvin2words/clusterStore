@@ -185,6 +185,107 @@ test("Runtime replay: forecasts during the outage, assessment and shadow advice 
   }
 });
 
+// ------------------------------------------------- review regressions ----
+
+/** Hand-built SIMULATED samples: 16s LFP, 100 Ah nameplate, one per minute. */
+function handSamples(steps) {
+  const t0 = Date.parse("2026-01-01T00:00:00Z");
+  return steps.map((step, i) => ({
+    kind: "sample",
+    seq: i + 1,
+    sourceId: "hand",
+    simulated: true,
+    sampledAt: new Date(t0 + i * 60_000).toISOString(),
+    recordedAt: new Date(t0 + i * 60_000).toISOString(),
+    readings: [
+      { signal: "battery_current_a", value: step.i, unit: "A", source: "device_reported", quality: "good" },
+      { signal: "battery_voltage_v", value: step.v, unit: "V", source: "device_reported", quality: "good" },
+      { signal: "battery_temperature_c", value: 25, unit: "C", source: "device_reported", quality: "good" },
+      { signal: "grid_available", value: step.grid, unit: "bool", source: "device_reported", quality: "good" },
+      { signal: "critical_load_power_w", value: step.i < 0 ? -step.i * step.v : 0, unit: "W", source: "device_reported", quality: "good" }
+    ]
+  }));
+}
+const repeat = (n, step) => Array.from({ length: n }, () => ({ ...step }));
+/** Charge, taper to a full-charge reference, rest. */
+const fullChargeThenRest = () => [
+  ...repeat(30, { i: 30, v: 55.0, grid: true }),
+  ...repeat(5, { i: 2, v: 55.6, grid: true }),
+  ...repeat(10, { i: 0, v: 54.0, grid: true })
+];
+
+test("A transient low-voltage dip during continued discharge is not an empty point", () => {
+  for (const variant of ["grid_returns", "load_pauses_later"]) {
+    const steps = [
+      ...fullChargeThenRest(),
+      ...repeat(10, { i: -10, v: 52.0, grid: false }),
+      { i: -10, v: 47.0, grid: false }, // one dip below 16 x 3.0 V
+      ...repeat(30, { i: -10, v: 52.0, grid: false }),
+      ...(variant === "load_pauses_later" ? repeat(3, { i: 0, v: 53.0, grid: false }) : []),
+      ...repeat(5, { i: 0, v: 53.0, grid: true })
+    ];
+    const analyzer = new OutageAnalyzer({ profile: declaredProfile(100, 16, 60), draws: 300 });
+    for (const record of handSamples(steps)) analyzer.ingest(record);
+    analyzer.finalize();
+    const events = analyzer.drainEvents().map((e) => e.event);
+    assert.ok(!events.includes("battery_exhausted"), `${variant}: a dip is not an exhaustion`);
+    const [assessment] = analyzer.capacityAssessments();
+    assert.equal(assessment.endpoints.end, "unanchored", `${variant}: end endpoint`);
+    assert.notEqual(assessment.status, "estimate", `${variant}: no full estimate from ~7 Ah of a 100 Ah battery`);
+    assert.ok(assessment.reasons.includes("no_empty_reference"), `${variant}: reason code`);
+  }
+});
+
+test("A real cutoff (loaded low voltage, then the load drops) is still the empty point", () => {
+  const steps = [
+    ...fullChargeThenRest(),
+    ...repeat(40, { i: -10, v: 51.0, grid: false }),
+    ...repeat(3, { i: -10, v: 47.5, grid: false }),
+    ...repeat(5, { i: 0, v: 50.5, grid: false }),
+    ...repeat(5, { i: 0, v: 52.0, grid: true })
+  ];
+  const analyzer = new OutageAnalyzer({ profile: declaredProfile(100, 16, 60), draws: 300 });
+  for (const record of handSamples(steps)) analyzer.ingest(record);
+  analyzer.finalize();
+  assert.ok(analyzer.drainEvents().some((e) => e.event === "battery_exhausted"));
+  const [assessment] = analyzer.capacityAssessments();
+  assert.equal(assessment.endpoints.end, "low_voltage_cutoff");
+  assert.equal(assessment.endpoints.start, "full_charge_tail");
+});
+
+test("An expired full-charge reference no longer pins samples in memory", () => {
+  const profile = declaredProfile(100, 16, 60);
+  const analyzer = new OutageAnalyzer({ profile, draws: 100 });
+  const maxAgeMs = analyzer.validity.maxAnchorAgeS * 1000;
+  const days = Math.ceil(maxAgeMs / 86_400_000) * 3; // three times the reference lifetime
+  const t0 = Date.parse("2026-01-01T00:00:00Z");
+  let seq = 0;
+  const feed = (minute, i, v) => {
+    seq += 1;
+    analyzer.ingest({
+      kind: "sample", seq, sourceId: "hand", simulated: true,
+      sampledAt: new Date(t0 + minute * 60_000).toISOString(),
+      recordedAt: new Date(t0 + minute * 60_000).toISOString(),
+      readings: [
+        { signal: "battery_current_a", value: i, unit: "A", source: "device_reported", quality: "good" },
+        { signal: "battery_voltage_v", value: v, unit: "V", source: "device_reported", quality: "good" },
+        { signal: "grid_available", value: true, unit: "bool", source: "device_reported", quality: "good" }
+      ]
+    });
+  };
+  let minute = 0;
+  for (const step of fullChargeThenRest()) feed(minute++, step.i, step.v);
+  assert.ok(analyzer.summary().fullChargeReference, "reference recorded");
+  // Days of grid-on samples with small cycling and no further full charge, 10 min apart.
+  const end = minute + days * 1440;
+  for (; minute < end; minute += 10) feed(minute, minute % 20 === 0 ? 3 : -3, 53.0);
+  const retainedSpanMs = analyzer.buffer.at(-1).t - analyzer.buffer[0].t;
+  assert.ok(
+    retainedSpanMs <= maxAgeMs + 2 * 3_600_000 + 600_000,
+    `retained ${(retainedSpanMs / 86_400_000).toFixed(1)} days; bound is the reference lifetime plus 2 h`
+  );
+});
+
 // ------------------------------------------------------------- runner ----
 
 let failures = 0;
