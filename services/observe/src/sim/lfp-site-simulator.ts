@@ -426,3 +426,35 @@ export function simulateCapacityScenario(scenario: CapacityScenario, seed: numbe
   const result = Object.keys(faults).length > 0 ? simulateSite({ ...params, faults }) : dry;
   return { ...result, scenario, seed, nominalAh, seriesCells: 16 };
 }
+
+/**
+ * The `npm run demo:observe` site: a SIMULATED 51.2 V 200 Ah LFP system at
+ * 88% health backing a ~1.2 kW critical load through three outages:
+ * one that runs the battery out, one short one (grid returns), and a second
+ * that runs it out after the first has measured capacity.
+ */
+export function simulateDemoSite(seed = 2026): SimSiteResult {
+  return simulateSite({
+    seed,
+    battery: { seriesCells: 16, nominalAh: 200, stateOfHealth: 0.88, temperatureC: 24 },
+    startAt: "2026-03-02T06:00:00.000Z",
+    samplePeriodS: 30,
+    initialSoc: 0.55,
+    chargeCRate: 0.3,
+    cvCellVoltage: 3.55,
+    tailCRate: 0.05,
+    cutoffCellVoltage: 2.9,
+    loadBaseW: 1_200,
+    pvPeakW: 0,
+    inverterEfficiency: 0.94,
+    phases: [
+      { kind: "grid", maxDurationS: 24 * 3600, charge: "to_full", restAfterS: 3 * 3600 },
+      { kind: "outage", maxDurationS: 48 * 3600, tailAfterExhaustionS: 1_800 },
+      { kind: "grid", maxDurationS: 24 * 3600, charge: "to_full", restAfterS: 5 * 3600 },
+      { kind: "outage", maxDurationS: 2.5 * 3600 },
+      { kind: "grid", maxDurationS: 24 * 3600, charge: "to_full", restAfterS: 4 * 3600 },
+      { kind: "outage", maxDurationS: 48 * 3600, tailAfterExhaustionS: 1_800 },
+      { kind: "grid", maxDurationS: 2 * 3600, charge: "none" }
+    ]
+  });
+}

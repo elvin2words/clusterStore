@@ -23,12 +23,23 @@ Each command below passed on a fresh clone on 2026-12-22 (Windows, Node 24.22.1)
 ```sh
 npm ci                        # install (dev dependencies only: typescript, tsx)
 npm run check                 # type-check all workspaces
-npm test                      # main suite: EMS, bridge, contracts, adapters, daemons
+npm test                      # everything below in tests/: EMS, bridge, contracts, Observe M2-M4
+npm run test:observe          # Observe only: read-only runtime, log, uplink, intelligence, proof
 npm run test:reference-model  # JS reference model of node firmware (not the C code)
 npm run test:overlay-adapter  # overlay BMS adapter
 npm run sim:smoke             # asserted end-to-end simulator run (fault, ack, recovery)
 npm run build                 # emit dist/ for the daemons
 npm run check:live-readiness  # structure-check the example live config pair
+```
+
+ClusterStore Observe (all demo data is SIMULATED):
+
+```sh
+npm run demo:observe          # replay a simulated site through 3 outages: forecasts, capacity,
+                              # sealed evidence, report, offline verification, tamper detection
+                              # (writes demo-output/report.html, bundle.json, anchor.json)
+npm run verify:observe -- demo-output/bundle.json --public-key demo-output/device.pub.pem --anchor demo-output/anchor.json
+npm run keygen:observe -- --out <dir outside the repo>   # per-device Ed25519 evidence key
 ```
 
 Windows-only helpers: `npm run audit:full` (runs everything above and skips firmware when no ARM toolchain is present), `npm run smoke:stack`, `npm run mqtt:mosquitto:check`.
@@ -50,6 +61,8 @@ Daemons (after `npm run build`): `npm run start:ems`, `npm run start:bridge`. Ex
 packages/contracts/          shared types, CAN/MQTT codecs, command validation and signing input
 services/cluster-ems/        site controller loop, fault manager, adapters (Modbus TCP, CAN shim, watchdog)
 services/utilitycore-bridge/ MQTT uplink, command intake (signed commands), telemetry buffer
+services/observe/            Observe: read-only sources, crash-safe log, uplink, intelligence/, proof/;
+                             sim/ (simulator) and validation/ (acceptance harness) are kept apart from the estimator
 firmware/node-firmware/      portable node controller (C): state machine, contactors, boot control, journal
 firmware/clusterstore-firmware/  STM32G474 BSP, images, CTest host tests
 docs/                        status.md (authoritative), adr/, later.md, specs; archive/ holds superseded docs

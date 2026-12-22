@@ -31,7 +31,7 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | M1 Capability-aware assets | Done | See §M1 |
 | M2 ClusterStore Observe runtime | Done (host-tested; no hardware) | See §M2 |
 | M3 Outage intelligence | Done (simulated only; no real battery data) | See §M3 |
-| M4 Battery Proof | Not started | |
+| M4 Battery Proof | Done (simulated data; software key) | See §M4 |
 
 ### M0 — evidence (2026-12-22)
 
@@ -128,6 +128,56 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
   - Stuck-sensor detection uses 60 identical readings; a coarse-resolution BMS on a constant load could trigger it falsely, which errs towards refusing.
   - PV during an outage is not modelled in the forecast drain.
 
+### M4 — evidence (2026-12-22)
+
+- **Sealing at record time:**
+  - Every log record carries `seal = {alg, keyId, prev, hash, sig}`.
+  - `hash = sha256(canonical({schema, deviceId, prev, record}))`, and the signature is Ed25519 over the hash.
+  - The seal is in the **same CRC-checked, fsync'd line** as the record, so a crash cannot separate them.
+  - The chain continues across reopen and torn-tail truncation (tested).
+- **Device key:**
+  - Created by `npm run keygen:observe`, mode 0600, never overwritten.
+  - The runtime and keygen **refuse a key path inside any git work tree** (tested). `*.key.pem` and `demo-output/` are gitignored.
+- **Anchor:** `ReferenceIngestReceiver.anchor()` returns the newest contiguously stored sealed record `(seq, hash)` held off-device. A bundle that ends before it is reported as `truncated_before_anchor`; a different hash at that seq is `anchor_hash_mismatch`.
+- **Offline verifier** (`npm run verify:observe`; `proof/bundle.ts`) runs three checks:
+  1. **Chain:** each record's hash, link, sequence and signature against an *independently supplied* public key, plus the anchor.
+  2. **Report:** rebuilding the report from the records must give exactly the report shipped.
+  3. **Analysis:** re-running the estimator over the sealed raw measurements must reproduce every sealed capacity result. It mirrors process restarts; this is tested.
+
+  Without a key or anchor it still runs but warns that it proves only self-consistency.
+- **Tamper tests** (`tests/observe-proof.test.mjs`, and again in the demo), each detected:
+
+  | Tampering | Detected as |
+  |---|---|
+  | Edited measurement | `hash_mismatch` |
+  | Removed record | `chain_break`, `sequence_gap` |
+  | Reordered records | `chain_break`, `sequence_not_increasing` |
+  | Edited report | `report_mismatch` |
+  | Truncated tail | `truncated_before_anchor` |
+  | Wrong public key | `bad_signature`, `unknown_key` |
+  | Inflated measurements re-signed with another key | `bad_signature`, `anchor_hash_mismatch` |
+- **Report** (`proof/report.ts`):
+  - A static, self-contained page for a non-engineer. It shows measured energy and capacity with a 90% range, test conditions, trend, outages (forecast against actual), evidence gaps in plain words, the shadow advice and its outcomes, and the limitations.
+  - Every claim names the sealed record it rests on. SIMULATED is shown in a banner and in the first limitation.
+  - The limitations state: "A valid signature shows that these records were not altered after this device recorded them. It does not prove that the sensors were accurate, and it does not guarantee the battery's future life."
+- **`npm run demo:observe`** (exit 0 on 2026-12-22, about 8 s on Windows):
+  - Replays a SIMULATED 51.2 V / 200 Ah site at 88% health through 3 outages, using the real runtime and a loopback uplink to the reference receiver.
+  - Results:
+    - Outage 1: forecast on the nameplate prior, 5.3–9.4 h, actual 8.5 h. Capacity 178.4 Ah (170.6–186.5).
+    - Outage 2: grid returned after 2.5 h. The forecast was censored and consistent, and capacity was refused (too shallow).
+    - Outage 3: forecast on the measured capacity, 6.6–11.2 h, actual 8.3 h. Capacity 178.0 Ah (170.0–186.3). The simulator truth was 174.9 Ah.
+  - 18/18 uncensored forecasts fell within range.
+  - The bundle verifies, and all 7 tampering cases are detected. CI runs the demo as a step (CI has not run).
+- **Performance fixes found by profiling the demo** (50 s → 8 s):
+  - `SampleLog.read` decoded every line before `fromSeq`; it now skips by position, falling back to a scan, and serves recent records from memory.
+  - `AckCursor` did one fsync'd write per ack; writes now coalesce. That means fewer fsyncs and less flash wear, and the cursor still reports only persisted values.
+- **Not proven:**
+  - **The key is a file on the device.** Anyone with root on the device can sign false records; a secure element or TPM is needed for a real pilot.
+  - Records after the latest anchor can be withheld undetected.
+  - The real UtilityCore ingest and anchor store do not exist; the reference receiver stands in for them.
+  - The analyzer's state (the last full-charge reference) is not persisted. After a restart, capacity and autonomy need a new full charge.
+  - The report has not been read by a real non-engineer.
+
 ## Capability register
 
 ### Controller stack (pre-Observe; kept, active control deferred)
@@ -167,6 +217,11 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 | Capacity from outage discharges (estimate / lower bound / refuse) | simulated (216 runs) | Not validated on a real pack |
 | Autonomy forecast with interval and scoring | simulated | Conservative; not validated on a real site |
 | Shadow recommendations with outcomes | simulated | Advisory text only, never actioned |
+| Sealed evidence records (hash chain + Ed25519, same line as record) | host-tested | Software key file; no secure element |
+| Off-device anchor and truncation detection | host-tested (reference receiver) | Real UtilityCore anchor store not built |
+| Offline verifier (chain, report rebuild, analysis re-run) | host-tested | |
+| One-page health report | host-tested (content checked) | Not reviewed by a real owner, insurer or lender |
+| `npm run demo:observe` | simulated, passes locally | Runs in CI once CI runs |
 
 ### Firmware (STM32G474 native node)
 
@@ -188,4 +243,6 @@ The first product is **ClusterStore Observe**: a read-only retrofit that can **p
 
 - **Wrong:** "software dispatch implies physical dispatch" (ADR 0001).
 - **Wrong:** "zero runtime dependencies justifies a hand-written MQTT client". Replaced by mqtt.js in M2.
+- **Wrong (found in M4):** the uplink spread `{...defaults, ...options}`, so an explicit `undefined` (no `uplink` config section) set `maxInFlight` to `undefined` and nothing was ever sent. A permissive `read()` hid it. Fixed with per-field defaults; `read()` now rejects a bad limit.
+- **Weak:** Observe must stay powered during outages, or every outage is also an observer outage. On site it must be on the battery-backed circuit or have its own UPS. This is a pilot wiring question.
 - **Wrong:** "PUBACK only after the handler finishes". Under mqtt.js that deadlocks any handler that publishes; the application-level ack is the receipt.

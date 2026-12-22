@@ -9,3 +9,7 @@ services/*/config/certs/*.key
 *.js.map
 misc/
 .claude/
+
+# Observe demo output and device keys
+demo-output/
+*.key.pem

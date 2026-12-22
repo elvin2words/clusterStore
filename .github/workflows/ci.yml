@@ -28,6 +28,8 @@ jobs:
       - run: npm run test:reference-model
       - run: npm run test:overlay-adapter
       - run: npm run sim:smoke
+      - name: Observe demo (SIMULATED; fails unless the bundle verifies and every tampering is detected)
+        run: npm run demo:observe -- --out "$RUNNER_TEMP/observe-demo"
       - name: Live-config structure check (no endpoint probes)
         run: npm run check:live-readiness
 

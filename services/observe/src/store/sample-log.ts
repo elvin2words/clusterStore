@@ -1,7 +1,7 @@
 import { mkdir, open, readdir, readFile, rm, stat, truncate, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { crc32 } from "node:zlib";
-import type { LogRecord, LogRecordBody } from "../types.ts";
+import { GENESIS_HASH, type LogRecord, type LogRecordBody, type RecordSealer } from "../types.ts";
 
 /**
  * Bounded, append-only, crash-safe record log.
@@ -33,6 +33,8 @@ export interface SampleLogOptions {
   /** Highest seq UtilityCore has durably acknowledged; used to report evictions honestly. */
   ackedThroughSeq?: () => number;
   now?: () => Date;
+  /** Seals every record (hash chain + signature) before it is written. */
+  sealer?: RecordSealer;
 }
 
 interface SegmentInfo {
@@ -79,8 +81,12 @@ export function decodeLine(line: string): LogRecord | undefined {
 
 export class SampleLog {
   public readonly recovery: SampleLogRecovery;
-  private readonly options: Required<Omit<SampleLogOptions, "ackedThroughSeq">> &
-    Pick<SampleLogOptions, "ackedThroughSeq">;
+  private readonly options: Required<Omit<SampleLogOptions, "ackedThroughSeq" | "sealer">> &
+    Pick<SampleLogOptions, "ackedThroughSeq" | "sealer">;
+  private lastHash = GENESIS_HASH;
+  /** Newest records appended by this process, so the uplink need not re-read segment files. */
+  private readonly recent: LogRecord[] = [];
+  private static readonly RECENT_LIMIT = 4096;
   private readonly segments: SegmentInfo[];
   private handle?: FileHandle;
   private nextSeq: number;
@@ -101,6 +107,7 @@ export class SampleLog {
       maxTotalBytes: options.maxTotalBytes ?? 256 * 1024 * 1024,
       fsync: options.fsync ?? true,
       ackedThroughSeq: options.ackedThroughSeq,
+      sealer: options.sealer,
       now: options.now ?? (() => new Date())
     };
     if (this.options.maxTotalBytes < 2 * this.options.maxSegmentBytes) {
@@ -160,6 +167,8 @@ export class SampleLog {
     }
 
     const log = new SampleLog(options, segments, nextSeq, recovery);
+    // Continue the hash chain from the newest surviving record.
+    log.lastHash = (await log.readLatest(1)).at(-1)?.seal?.hash ?? GENESIS_HASH;
     const latestEviction = (await log.readLatest(10_000))
       .filter((record) => record.kind === "evicted")
       .at(-1);
@@ -200,7 +209,15 @@ export class SampleLog {
 
   /** Records with seq >= fromSeq, in order, up to limit. Corrupt lines are skipped. */
   public async read(fromSeq: number, limit = 500): Promise<LogRecord[]> {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError(`SampleLog.read limit must be a positive integer, got ${String(limit)}.`);
+    }
     await this.chain;
+    const oldestCached = this.recent[0]?.seq;
+    if (oldestCached !== undefined && fromSeq >= oldestCached) {
+      const start = fromSeq - oldestCached;
+      return this.recent.slice(start, start + limit);
+    }
     const out: LogRecord[] = [];
     for (const segment of this.segments) {
       if (segment.lastSeq < fromSeq || segment.lastSeq < segment.firstSeq) {
@@ -212,7 +229,18 @@ export class SampleLog {
       } catch {
         continue; // evicted concurrently
       }
-      for (const line of content.split("\n")) {
+      const lines = content.split("\n");
+      // Line i of a segment normally holds seq firstSeq + i, so skip straight
+      // there; if that line is not the expected record (media damage), scan.
+      let start = Math.max(0, fromSeq - segment.firstSeq);
+      if (start > 0) {
+        const probe = start < lines.length ? decodeLine(lines[start]!) : undefined;
+        if (!probe || probe.seq !== segment.firstSeq + start) {
+          start = 0;
+        }
+      }
+      for (let index = start; index < lines.length; index += 1) {
+        const line = lines[index]!;
         if (line.length === 0) {
           continue;
         }
@@ -258,11 +286,16 @@ export class SampleLog {
     if (this.closed) {
       throw new Error("SampleLog is closed.");
     }
-    const record = {
+    const unsealed = {
       ...body,
       seq: this.nextSeq,
       recordedAt: this.options.now().toISOString()
     } as LogRecord;
+    // The seal is in the same checksummed, fsync'd line: a record and its
+    // signature are durable together or not at all.
+    const record: LogRecord = this.options.sealer
+      ? { ...unsealed, seal: this.options.sealer.seal(unsealed, this.lastHash) }
+      : unsealed;
     const line = encodeLine(record);
     const lineBytes = Buffer.byteLength(line, "utf8");
 
@@ -281,6 +314,13 @@ export class SampleLog {
     active.bytes += lineBytes;
     active.lastSeq = record.seq;
     this.nextSeq = record.seq + 1;
+    if (record.seal) {
+      this.lastHash = record.seal.hash;
+    }
+    this.recent.push(record);
+    if (this.recent.length > SampleLog.RECENT_LIMIT) {
+      this.recent.shift();
+    }
 
     if (allowEviction) {
       await this.enforceBudget();
@@ -305,6 +345,9 @@ export class SampleLog {
     while (total() > this.options.maxTotalBytes && this.segments.length > 1) {
       const oldest = this.segments.shift()!;
       await rm(oldest.file, { force: true });
+      while (this.recent.length > 0 && this.recent[0]!.seq <= oldest.lastSeq) {
+        this.recent.shift();
+      }
       if (oldest.lastSeq < oldest.firstSeq) {
         continue;
       }

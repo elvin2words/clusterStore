@@ -12,3 +12,6 @@ export * from "./runtime.ts";
 export * from "./page.ts";
 export * from "./intelligence/capacity.ts";
 export * from "./intelligence/outage-analyzer.ts";
+export * from "./proof/evidence.ts";
+export * from "./proof/report.ts";
+export * from "./proof/bundle.ts";

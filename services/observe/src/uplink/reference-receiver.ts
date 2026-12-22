@@ -7,6 +7,7 @@ import {
   type ObserveRecordEnvelope
 } from "./protocol.ts";
 import type { UplinkTransport } from "./uplink.ts";
+import { ANCHOR_SCHEMA, type EvidenceAnchor } from "../proof/evidence.ts";
 
 /**
  * Reference implementation of the UtilityCore side of the ingest contract,
@@ -41,6 +42,28 @@ export class ReferenceIngestReceiver {
 
   public ackedThrough(): number {
     return this.contiguousThrough;
+  }
+
+  /**
+   * The newest sealed record this receiver holds without holes: the
+   * off-device anchor. A device-side bundle that ends before it, or disagrees
+   * with its hash, has been truncated or rewritten.
+   */
+  public anchor(now: () => Date = () => new Date()): EvidenceAnchor | undefined {
+    for (let seq = this.contiguousThrough; seq >= 1; seq -= 1) {
+      const hash = this.stored.get(seq)?.record.seal?.hash;
+      if (hash) {
+        return {
+          schema: ANCHOR_SCHEMA,
+          deviceId: this.options.deviceId,
+          seq,
+          hash,
+          anchoredAt: now().toISOString(),
+          anchoredBy: "reference-ingest-receiver"
+        };
+      }
+    }
+    return undefined;
   }
 
   public async start(): Promise<void> {

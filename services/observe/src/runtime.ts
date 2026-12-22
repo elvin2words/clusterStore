@@ -11,6 +11,9 @@ import { ObserveUplink, type UplinkTransport } from "./uplink/uplink.ts";
 import type { LogRecord, QualityFlag, SourceSnapshot } from "./types.ts";
 import type { BatteryEvidenceProfile } from "./intelligence/capacity.ts";
 import { OutageAnalyzer } from "./intelligence/outage-analyzer.ts";
+import { Ed25519RecordSealer } from "./proof/evidence.ts";
+import { exportEvidenceBundle, verificationSummary, verifyEvidenceBundle, type EvidenceBundle } from "./proof/bundle.ts";
+import { renderHealthReportHtml } from "./proof/report.ts";
 
 /**
  * ClusterStore Observe runtime profile.
@@ -47,6 +50,11 @@ export interface ObserveConfig {
    * runtime still records evidence but reports insufficient_evidence.
    */
   battery?: BatteryEvidenceProfile;
+  /**
+   * Seal every record with a per-device Ed25519 key. The key file must live
+   * outside any git work tree (enforced); create it with `npm run keygen:observe`.
+   */
+  evidence?: { privateKeyPath: string };
 }
 
 export type ObserveSourceConfig =
@@ -80,6 +88,12 @@ export function validateObserveConfig(config: unknown): string[] {
   for (const key of ["siteId", "deviceId", "cursorPath"]) {
     if (typeof value[key] !== "string" || (value[key] as string).length === 0) {
       issues.push(`${key} must be a non-empty string.`);
+    }
+  }
+  if (value.evidence !== undefined) {
+    const evidence = value.evidence as Record<string, unknown>;
+    if (typeof evidence !== "object" || evidence === null || typeof evidence.privateKeyPath !== "string") {
+      issues.push("evidence.privateKeyPath must be a string.");
     }
   }
   if (typeof value.sampleIntervalMs !== "number" || !(value.sampleIntervalMs > 0)) {
@@ -151,6 +165,7 @@ export class ObserveRuntime {
   public cursor!: AckCursor;
   public uplink?: ObserveUplink;
   public transport?: UplinkTransport;
+  public sealer?: Ed25519RecordSealer;
   private readonly config: ObserveConfig;
   private readonly options: ObserveRuntimeOptions;
   private readonly now: () => Date;
@@ -186,13 +201,17 @@ export class ObserveRuntime {
 
   public async start(options: { schedule?: boolean } = {}): Promise<void> {
     this.cursor = await AckCursor.open(this.config.cursorPath);
+    if (this.config.evidence) {
+      this.sealer = await Ed25519RecordSealer.fromFile(this.config.deviceId, this.config.evidence.privateKeyPath);
+    }
     this.log = await SampleLog.open({
       directory: this.config.log.directory,
       maxSegmentBytes: this.config.log.maxSegmentBytes,
       maxTotalBytes: this.config.log.maxTotalBytes,
       fsync: this.config.log.fsync,
       ackedThroughSeq: () => this.cursor.get(),
-      now: this.now
+      now: this.now,
+      sealer: this.sealer
     });
     this.sources = this.options.sources ?? (await this.buildSources());
     await this.recoverAfterRestart();
@@ -392,6 +411,19 @@ export class ObserveRuntime {
     }
   }
 
+  /** Sealed records, the report built from them and the public key, for offline checking. */
+  public async exportBundle(): Promise<EvidenceBundle> {
+    if (!this.sealer) {
+      throw new Error("Evidence sealing is not configured (config.evidence).");
+    }
+    return exportEvidenceBundle({
+      log: this.log,
+      siteId: this.config.siteId,
+      deviceId: this.config.deviceId,
+      publicKeyPem: this.sealer.publicKeyPem
+    });
+  }
+
   private dataQuality(): { overall: QualityFlag; good: number; suspect: number; bad: number } {
     const counts = { good: 0, suspect: 0, bad: 0 };
     for (const state of this.signals.values()) {
@@ -451,6 +483,15 @@ export class ObserveRuntime {
       at: nowIso,
       detail: this.log.recovery.truncatedBytes > 0 ? { recovery: this.log.recovery } : undefined
     });
+    if (this.config.battery) {
+      // The estimator's inputs are part of the evidence, so the verifier can re-run it.
+      await this.append({
+        kind: "event",
+        event: "evidence.battery_profile",
+        at: nowIso,
+        detail: { profile: this.config.battery }
+      });
+    }
     for (const source of this.sources) {
       const last = lastSample.get(source.id);
       if (last && !source.simulated && Date.parse(nowIso) - Date.parse(last) > 2 * this.config.sampleIntervalMs) {
@@ -522,13 +563,30 @@ export class ObserveRuntime {
         json(200, this.state());
         return;
       }
+      if (url.pathname === "/report" || url.pathname === "/api/evidence-bundle") {
+        if (!this.sealer) {
+          json(404, { error: "Evidence sealing is not configured." });
+          return;
+        }
+        const bundle = await this.exportBundle();
+        if (url.pathname === "/api/evidence-bundle") {
+          json(200, bundle);
+          return;
+        }
+        // Self-check only (key from the device itself); real verification is offline with an independent key.
+        const summary = verificationSummary(verifyEvidenceBundle(bundle, { publicKeyPem: this.sealer.publicKeyPem }));
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        response.end(renderHealthReportHtml(bundle.report, { ok: summary.ok, lines: ["Device self-check (not an independent verification):", ...summary.lines] }));
+        return;
+      }
       if (url.pathname === "/api/health") {
         json(200, { ok: true, started: this.started });
         return;
       }
       if (url.pathname === "/api/records") {
         const from = Number(url.searchParams.get("from") ?? "1");
-        const limit = Math.min(1_000, Number(url.searchParams.get("limit") ?? "200"));
+        const requested = Math.floor(Number(url.searchParams.get("limit") ?? "200"));
+        const limit = Number.isFinite(requested) && requested >= 1 ? Math.min(1_000, requested) : 200;
         json(200, await this.log.read(Number.isFinite(from) ? from : 1, limit));
         return;
       }

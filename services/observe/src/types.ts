@@ -83,4 +83,25 @@ export type LogRecord = LogRecordBody & {
   seq: number;
   /** Wall-clock time the record was written locally. */
   recordedAt: string;
+  /** Evidence seal, written in the same line as the record (Milestone 4). */
+  seal?: RecordSeal;
 };
+
+/** Previous-hash value for the first sealed record of a chain. */
+export const GENESIS_HASH = "0".repeat(64);
+
+/**
+ * Hash-chain link plus a per-device Ed25519 signature over the hash.
+ * hash = sha256(canonical({schema, deviceId, prev, record-without-seal})).
+ */
+export interface RecordSeal {
+  alg: "ed25519-sha256";
+  keyId: string;
+  prev: string;
+  hash: string;
+  sig: string;
+}
+
+export interface RecordSealer {
+  seal(record: LogRecord, prevHash: string): RecordSeal;
+}
