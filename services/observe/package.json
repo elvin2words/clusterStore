@@ -1,0 +1,17 @@
+{
+  "name": "@clusterstore/observe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "ClusterStore Observe: read-only site observation, durable local log, outage intelligence and signed battery evidence.",
+  "main": "./dist/services/observe/src/index.js",
+  "types": "./dist/services/observe/src/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@clusterstore/contracts": "0.1.0",
+    "mqtt": "5.18.1"
+  }
+}

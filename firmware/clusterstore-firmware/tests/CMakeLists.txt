@@ -24,25 +24,14 @@ target_link_libraries(cluster_platform_sim
         cs_cluster_node_firmware_core
 )
 
-add_executable(test_boot_control
-    test_boot_control.c
+add_executable(test_node_event_journal
+    test_node_event_journal.c
 )
-target_link_libraries(test_boot_control
+target_link_libraries(test_node_event_journal
     PRIVATE
-        cs_boot_control
-        cs_flash_sim
+        cs_cluster_node_firmware_core
 )
-add_test(NAME test_boot_control COMMAND test_boot_control)
-
-add_executable(test_journal
-    test_journal.c
-)
-target_link_libraries(test_journal
-    PRIVATE
-        cs_journal
-        cs_flash_sim
-)
-add_test(NAME test_journal COMMAND test_journal)
+add_test(NAME test_node_event_journal COMMAND test_node_event_journal)
 
 add_executable(test_cluster_platform
     test_cluster_platform.c

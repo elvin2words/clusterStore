@@ -76,8 +76,6 @@ function Invoke-SmokeCompile {
     $root = $WorkspaceRoot
     $commonIncludes = @(
         "-I$root\lib\cluster_platform",
-        "-I$root\lib\boot_control",
-        "-I$root\lib\journal",
         "-I$root\bsp\stm32g474",
         "-I$root\app",
         "-I$root\tests",
@@ -86,9 +84,6 @@ function Invoke-SmokeCompile {
 
     $sources = @(
         @{ Source = "lib\cluster_platform\cs_cluster_platform.c"; Object = "cs_cluster_platform.o"; Includes = @("-I$root\lib\cluster_platform") }
-        @{ Source = "lib\boot_control\cs_crc32.c"; Object = "cs_crc32.o"; Includes = @("-I$root\lib\boot_control") }
-        @{ Source = "lib\boot_control\cs_boot_control.c"; Object = "cs_boot_control.o"; Includes = @("-I$root\lib\cluster_platform", "-I$root\lib\boot_control") }
-        @{ Source = "lib\journal\cs_journal.c"; Object = "cs_journal.o"; Includes = @("-I$root\lib\cluster_platform", "-I$root\lib\boot_control", "-I$root\lib\journal") }
         @{ Source = "bsp\stm32g474\cs_adc_g474.c"; Object = "cs_adc_g474.o"; Includes = @("-I$root\bsp\stm32g474", "-I$root\lib\cluster_platform") }
         @{ Source = "bsp\stm32g474\cs_can_g474.c"; Object = "cs_can_g474.o"; Includes = @("-I$root\bsp\stm32g474", "-I$root\lib\cluster_platform") }
         @{ Source = "bsp\stm32g474\cs_flash_g474.c"; Object = "cs_flash_g474.o"; Includes = @("-I$root\bsp\stm32g474", "-I$root\lib\cluster_platform") }
@@ -97,8 +92,6 @@ function Invoke-SmokeCompile {
         @{ Source = "bsp\stm32g474\cs_bsp_g474.c"; Object = "cs_bsp_g474.o"; Includes = @("-I$root\bsp\stm32g474", "-I$root\lib\cluster_platform") }
         @{ Source = "app\cs_can_bench_node.c"; Object = "cs_can_bench_node.o"; Includes = @("-I$root\app", "-I$root\bsp\stm32g474", "-I$root\lib\cluster_platform") }
         @{ Source = "tests\fixtures\flash_sim.c"; Object = "flash_sim.o"; Includes = @("-I$root\tests", "-I$root\tests\fixtures", "-I$root\lib\cluster_platform") }
-        @{ Source = "tests\test_boot_control.c"; Object = "test_boot_control.o"; Includes = $commonIncludes }
-        @{ Source = "tests\test_journal.c"; Object = "test_journal.o"; Includes = $commonIncludes }
         @{ Source = "tests\test_cluster_platform.c"; Object = "test_cluster_platform.o"; Includes = $commonIncludes }
         @{ Source = "tests\test_g474_bsp.c"; Object = "test_g474_bsp.o"; Includes = $commonIncludes }
     )

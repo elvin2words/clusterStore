@@ -1,6 +1,6 @@
+import { ModbusTcpTransport } from "./adapters/modbus-tcp-transport.ts";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
-import { Socket } from "node:net";
 import {
   mkdir,
   readFile,
@@ -636,10 +636,11 @@ class StateFileGridInverterPort implements GridInverterPort {
 
 export class ModbusTcpGridInverterPort implements GridInverterPort {
   private readonly config: ModbusTcpGridInverterConfig;
-  private transactionId = 0;
+  private readonly transport: ModbusTcpTransport;
 
   public constructor(config: ModbusTcpGridInverterConfig) {
     this.config = config;
+    this.transport = new ModbusTcpTransport(config);
   }
 
   public async readState(): Promise<GridInverterState> {
@@ -827,103 +828,9 @@ export class ModbusTcpGridInverterPort implements GridInverterPort {
     }
   }
 
-  private async sendRequest(pdu: Buffer): Promise<Buffer> {
-    const transactionId = (this.transactionId + 1) % 0xffff;
-    this.transactionId = transactionId;
-
-    return new Promise<Buffer>((resolvePromise, rejectPromise) => {
-      const socket = new Socket();
-      const timeoutMs = this.config.timeoutMs ?? 5_000;
-      let settled = false;
-      const chunks: Buffer[] = [];
-
-      const finalize = (callback: () => void): void => {
-        if (settled) {
-          return;
-        }
-
-        settled = true;
-        socket.destroy();
-        callback();
-      };
-
-      socket.setTimeout(timeoutMs);
-      socket.once("timeout", () => {
-        finalize(() => {
-          rejectPromise(
-            new Error(
-              `Timed out waiting for Modbus response from ${this.config.host}:${String(this.config.port)}`
-            )
-          );
-        });
-      });
-      socket.once("error", (error) => {
-        finalize(() => {
-          rejectPromise(error);
-        });
-      });
-      socket.on("data", (chunk) => {
-        chunks.push(chunk);
-        const packet = Buffer.concat(chunks);
-        if (packet.byteLength < 7) {
-          return;
-        }
-
-        const length = packet.readUInt16BE(4);
-        const frameLength = 6 + length;
-        if (packet.byteLength < frameLength) {
-          return;
-        }
-
-        const responseTransactionId = packet.readUInt16BE(0);
-        if (responseTransactionId !== transactionId) {
-          return;
-        }
-
-        const functionCode = packet.readUInt8(7);
-        if ((functionCode & 0x80) !== 0) {
-          const exceptionCode = packet.readUInt8(8);
-          finalize(() => {
-            rejectPromise(
-              new Error(
-                `Modbus exception: ${modbusExceptionName(exceptionCode)} (0x${exceptionCode.toString(16).padStart(2, "0")}) for function 0x${(functionCode & 0x7f).toString(16).padStart(2, "0")}`
-              )
-            );
-          });
-          return;
-        }
-
-        const payload = packet.subarray(7, frameLength);
-        finalize(() => {
-          resolvePromise(payload);
-        });
-      });
-      socket.connect(this.config.port, this.config.host, () => {
-        const frame = Buffer.alloc(7 + pdu.byteLength);
-        frame.writeUInt16BE(transactionId, 0);
-        frame.writeUInt16BE(0, 2);
-        frame.writeUInt16BE(pdu.byteLength + 1, 4);
-        frame.writeUInt8(this.config.unitId, 6);
-        pdu.copy(frame, 7);
-        socket.write(frame);
-      });
-    });
+  private sendRequest(pdu: Buffer): Promise<Buffer> {
+    return this.transport.request(pdu);
   }
-}
-
-function modbusExceptionName(code: number): string {
-  const names: Record<number, string> = {
-    0x01: "Illegal Function",
-    0x02: "Illegal Data Address",
-    0x03: "Illegal Data Value",
-    0x04: "Server Device Failure",
-    0x05: "Acknowledge",
-    0x06: "Server Device Busy",
-    0x08: "Memory Parity Error",
-    0x0a: "Gateway Path Unavailable",
-    0x0b: "Gateway Target Device Failed to Respond"
-  };
-  return names[code] ?? "Unknown Exception";
 }
 
 function decodeNumericWords(
@@ -1029,6 +936,13 @@ class FileHmiPort implements HmiPort {
     for (const alert of alerts) {
       await appendJsonLine(this.config.alertsPath, alert);
     }
+  }
+}
+
+export class CycleInFlightError extends Error {
+  public constructor() {
+    super("A control cycle is already in progress.");
+    this.name = "CycleInFlightError";
   }
 }
 
@@ -1248,6 +1162,11 @@ export class ClusterEmsDaemon {
   }
 
   public async runCycle(): Promise<ClusterTelemetry> {
+    if (this.cycleInFlight) {
+      // Never run a second cycle beside a hung one: its watchdog kick would
+      // hide the hang from the hardware watchdog.
+      throw new CycleInFlightError();
+    }
     this.state.lastCycleAt = this.clock.now().toISOString();
     this.cycleInFlight = true;
     try {
@@ -1316,7 +1235,15 @@ export class ClusterEmsDaemon {
       }
 
       if (method === "POST" && url.pathname === "/run-cycle") {
-        writeJsonResponse(response, 200, await this.runCycle());
+        try {
+          writeJsonResponse(response, 200, await this.runCycle());
+        } catch (error) {
+          if (error instanceof CycleInFlightError) {
+            writeJsonResponse(response, 409, { error: error.message });
+            return;
+          }
+          throw error;
+        }
         return;
       }
 

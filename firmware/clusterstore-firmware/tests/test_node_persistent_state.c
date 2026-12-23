@@ -111,6 +111,64 @@ static int test_generation_advances_on_each_save(void) {
     return EXIT_SUCCESS;
 }
 
+static int test_corrupt_newest_copy_recovers_previous_state(void) {
+    cluster_platform_sim_t sim;
+    cluster_platform_t platform;
+    cluster_flash_layout_config_t cfg;
+    cluster_flash_layout_t layout;
+    cluster_persistent_state_t state;
+    cluster_persistent_state_t reloaded;
+    uint32_t newest_copy_address;
+    uint8_t *newest_copy;
+
+    fill_layout_config(&cfg);
+    CS_TEST_ASSERT_TRUE(cluster_platform_sim_init(
+        &sim, TEST_FLASH_BASE, TEST_FLASH_SIZE, TEST_PAGE_SIZE));
+    cluster_platform_sim_bind(&sim, &platform);
+    CS_TEST_ASSERT_TRUE(cluster_flash_layout_build(&cfg, &layout));
+
+    cluster_persistent_state_init(&state, &platform, &layout, TEST_JOURNAL_CAP);
+    CS_TEST_ASSERT_TRUE(
+        cluster_persistent_state_load(&state, CLUSTER_BOOT_SLOT_A, "0.1.0"));
+
+    state.journal_metadata.head = 1U;
+    state.journal_metadata.count = 2U;
+    state.journal_metadata.next_sequence = 3U;
+    CS_TEST_ASSERT_TRUE(cluster_persistent_state_save(&state)); /* generation 1 */
+
+    state.journal_metadata.head = 2U;
+    state.journal_metadata.count = 4U;
+    state.journal_metadata.next_sequence = 9U;
+    CS_TEST_ASSERT_TRUE(cluster_persistent_state_save(&state)); /* generation 2 */
+
+    /* Simulate a torn write: corrupt the copy holding generation 2. */
+    newest_copy_address = layout.metadata_address +
+        (uint32_t)state.active_copy_index *
+            (layout.metadata_size_bytes / CLUSTER_PERSISTENT_STATE_COPY_COUNT);
+    newest_copy = cluster_platform_sim_ptr(&sim, newest_copy_address);
+    CS_TEST_ASSERT_TRUE(newest_copy != NULL);
+    newest_copy[12] ^= 0xFFU;
+
+    cluster_persistent_state_init(&reloaded, &platform, &layout, TEST_JOURNAL_CAP);
+    CS_TEST_ASSERT_TRUE(
+        cluster_persistent_state_load(&reloaded, CLUSTER_BOOT_SLOT_A, "0.1.0"));
+    CS_TEST_ASSERT_EQ_U32(reloaded.generation, 1U);
+    CS_TEST_ASSERT_EQ_U32(reloaded.journal_metadata.head, 1U);
+    CS_TEST_ASSERT_EQ_U32(reloaded.journal_metadata.count, 2U);
+    CS_TEST_ASSERT_EQ_U32(reloaded.journal_metadata.next_sequence, 3U);
+
+    /* The next save must not overwrite the surviving good copy. */
+    CS_TEST_ASSERT_TRUE(cluster_persistent_state_save(&reloaded));
+    CS_TEST_ASSERT_EQ_U32(reloaded.generation, 2U);
+    cluster_persistent_state_init(&state, &platform, &layout, TEST_JOURNAL_CAP);
+    CS_TEST_ASSERT_TRUE(
+        cluster_persistent_state_load(&state, CLUSTER_BOOT_SLOT_A, "0.1.0"));
+    CS_TEST_ASSERT_EQ_U32(state.generation, 2U);
+
+    cluster_platform_sim_deinit(&sim);
+    return EXIT_SUCCESS;
+}
+
 static int test_bootloader_runtime_fresh_flash_stays_in_bootloader(void) {
     cluster_platform_sim_t sim;
     cluster_platform_t platform;
@@ -211,6 +269,19 @@ static int test_bootloader_runtime_trial_exhaustion_fallback(void) {
 
     CS_TEST_ASSERT_TRUE(cluster_bootloader_runtime_init(&runtime, &boot_cfg));
 
+    /* Slot B is the known-good image: activate it and confirm it. */
+    CS_TEST_ASSERT_TRUE(cluster_boot_control_activate_slot(
+        &runtime.persistent_state.boot_control,
+        &runtime.flash_layout,
+        CLUSTER_BOOT_SLOT_B,
+        "0.1.0-fallback",
+        0x4000UL,
+        0xCAFEBABEUL,
+        1U));
+    CS_TEST_ASSERT_TRUE(cluster_boot_control_confirm_active(
+        &runtime.persistent_state.boot_control));
+
+    /* Slot A is a new candidate with a single trial boot; B becomes fallback. */
     CS_TEST_ASSERT_TRUE(cluster_boot_control_activate_slot(
         &runtime.persistent_state.boot_control,
         &runtime.flash_layout,
@@ -219,16 +290,6 @@ static int test_bootloader_runtime_trial_exhaustion_fallback(void) {
         0x4000UL,
         0xDEADBEEFUL,
         1U));
-    cluster_boot_control_update_crc(&runtime.persistent_state.boot_control);
-
-    CS_TEST_ASSERT_TRUE(cluster_boot_control_activate_slot(
-        &runtime.persistent_state.boot_control,
-        &runtime.flash_layout,
-        CLUSTER_BOOT_SLOT_B,
-        "0.1.0-fallback",
-        0x4000UL,
-        0xCAFEBABEUL,
-        0U));
     cluster_boot_control_update_crc(&runtime.persistent_state.boot_control);
     CS_TEST_ASSERT_TRUE(cluster_persistent_state_save(&runtime.persistent_state));
 
@@ -249,6 +310,9 @@ int main(void) {
     if (test_fresh_load_uses_defaults() != EXIT_SUCCESS) { result = EXIT_FAILURE; }
     if (test_save_and_reload_round_trip() != EXIT_SUCCESS) { result = EXIT_FAILURE; }
     if (test_generation_advances_on_each_save() != EXIT_SUCCESS) { result = EXIT_FAILURE; }
+    if (test_corrupt_newest_copy_recovers_previous_state() != EXIT_SUCCESS) {
+        result = EXIT_FAILURE;
+    }
     if (test_bootloader_runtime_fresh_flash_stays_in_bootloader() != EXIT_SUCCESS) {
         result = EXIT_FAILURE;
     }

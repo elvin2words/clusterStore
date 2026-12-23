@@ -17,6 +17,12 @@ import {
 } from "../packages/contracts/src/index.ts";
 import { FaultManager } from "../services/cluster-ems/src/fault-manager.ts";
 import {
+  createCapabilityRegistry,
+  validateCapabilityProfile
+} from "../packages/contracts/src/capabilities.ts";
+import { ClusterEmsController } from "../services/cluster-ems/src/ems-controller.ts";
+import { allocateCurrent } from "../services/cluster-ems/src/dispatch.ts";
+import {
   ClusterEmsDaemon,
   ModbusTcpGridInverterPort,
   loadClusterEmsDaemonConfig
@@ -35,7 +41,8 @@ import {
   createBridgeRuntime,
   createDefaultConfig,
   createEmsRuntime,
-  createNode
+  createNode,
+  createNodeProfile
 } from "./support/in-memory-runtime.mjs";
 import { FakeModbusServer } from "./support/fake-modbus-server.mjs";
 import { FakeMqttBroker } from "./support/fake-mqtt-broker.mjs";
@@ -183,6 +190,17 @@ async function startFakeEmsApiServer() {
       });
     }
   };
+}
+
+async function waitFor(condition, { timeoutMs = 5_000, intervalMs = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await condition()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`waitFor timed out after ${String(timeoutMs)} ms`);
 }
 
 test("CAN payload helpers round-trip the aligned wire contract", () => {
@@ -704,7 +722,9 @@ test("Bridge daemon publishes telemetry over MQTT and routes remote commands to 
   try {
     await daemon.start();
     await daemon.publishCycle();
-    await sleep(75);
+    await waitFor(() =>
+      broker.messages.some((message) => message.topic === telemetryTopic("site-alpha", "cluster-01"))
+    );
 
     const publishedTelemetry = broker.messages.find(
       (message) => message.topic === telemetryTopic("site-alpha", "cluster-01")
@@ -741,7 +761,12 @@ test("Bridge daemon publishes telemetry over MQTT and routes remote commands to 
       commandsTopic("site-alpha", "cluster-01"),
       JSON.stringify(wrapCommand(now.toISOString(), command))
     );
-    await sleep(150);
+    await waitFor(
+      () =>
+        broker.messages.filter(
+          (message) => message.topic === commandAckTopic("site-alpha", "cluster-01")
+        ).length >= 2
+    );
 
     assert.equal(emsApi.receivedCommands.length, 1);
     assert.equal(emsApi.receivedCommands[0].id, "cmd-live-001");
@@ -1088,25 +1113,17 @@ test("Daemon config loaders resolve environment placeholders and numeric overrid
   }
 });
 
-test("EMS watchdog triggers fail-safe when runCycle throws an unhandled exception", async () => {
+test("EMS watchdog triggers fail-safe when the control logic throws", async () => {
   const runtime = createEmsRuntime();
-  const originalRead = runtime.inverter.readState.bind(runtime.inverter);
-  runtime.inverter.readState = async () => {
-    throw new Error("Inverter bus fault");
+  runtime.controller.buildTelemetry = () => {
+    throw new TypeError("controller logic bug");
   };
 
-  try {
-    await runtime.controller.runCycle();
-    assert.fail("Expected runCycle to throw");
-  } catch (error) {
-    assert.match(error.message, /Inverter bus fault/);
-  }
-
+  await assert.rejects(() => runtime.controller.runCycle(), /controller logic bug/);
   assert.equal(runtime.watchdog.failSafeReasons.length, 1);
-  assert.match(runtime.watchdog.failSafeReasons[0], /Inverter bus fault/);
+  assert.match(runtime.watchdog.failSafeReasons[0], /controller logic bug/);
+  assert.equal(runtime.watchdog.kickCount, 0);
   assert.ok(runtime.journal.events.some((event) => event.kind === "ems.fail_safe"));
-
-  runtime.inverter.readState = originalRead;
 });
 
 test("Bridge replays all buffered messages in order when LTE recovers after outage", async () => {
@@ -1181,6 +1198,552 @@ test("Bridge deduplicates commands with the same idempotency key on reconnect", 
   assert.equal(afterSecond[afterSecond.length - 1], "duplicate", "Second delivery should be deduplicated");
 });
 
+// ---------------------------------------------------------------------------
+// Stage 0 behaviour tests: watchdog semantics, recovery commands, alarm
+// acknowledgement, override isolation, allocator strategies.
+// ---------------------------------------------------------------------------
+
+function buildEmsCommand(runtime, sequence, type, payload = {}, overrides = {}) {
+  const nowIso = runtime.clock.now().toISOString();
+  const expiresAt = new Date(runtime.clock.now().getTime() + 60_000).toISOString();
+  return {
+    id: `cmd-${type}-${String(sequence)}`,
+    idempotencyKey: `idem-${type}-${String(sequence)}`,
+    sequence,
+    type,
+    createdAt: nowIso,
+    expiresAt,
+    requestedBy: overrides.requestedBy ?? "service@test",
+    target: { siteId: "site-alpha", clusterId: "cluster-01", ...(overrides.target ?? {}) },
+    authorization: {
+      tokenId: `token-${String(sequence)}`,
+      role: overrides.role ?? "service",
+      scopes: [`cluster:${type}`],
+      issuedAt: nowIso,
+      expiresAt
+    },
+    payload
+  };
+}
+
+async function runUntilMode(runtime, modes, maxCycles = 30) {
+  let telemetry;
+  for (let cycle = 0; cycle < maxCycles; cycle += 1) {
+    telemetry = await runtime.controller.runCycle();
+    if (modes.includes(telemetry.clusterMode)) {
+      return telemetry;
+    }
+    runtime.clock.advanceMs(1_000);
+  }
+  return telemetry;
+}
+
+test("EMS kicks the watchdog only after a fully successful cycle", async () => {
+  const runtime = createEmsRuntime();
+  await runtime.controller.runCycle();
+  assert.equal(runtime.watchdog.kickCount, 1);
+
+  runtime.hmi.render = async () => {
+    throw new Error("HMI render failed late in the cycle");
+  };
+  await assert.rejects(() => runtime.controller.runCycle(), /HMI render failed/);
+  assert.equal(runtime.watchdog.kickCount, 1, "A failed cycle must not kick the watchdog");
+});
+
+test("EMS latches fail-safe and stops kicking after consecutive control-logic failures", async () => {
+  const runtime = createEmsRuntime();
+  const originalBuild = runtime.controller.buildTelemetry;
+  runtime.controller.buildTelemetry = () => {
+    throw new TypeError("controller logic bug");
+  };
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await assert.rejects(() => runtime.controller.runCycle(), /controller logic bug/);
+    runtime.clock.advanceMs(1_000);
+  }
+  assert.equal(runtime.watchdog.kickCount, 0);
+  assert.ok(runtime.journal.events.some((event) => event.kind === "ems.fail_safe_latched"));
+
+  delete runtime.controller.buildTelemetry;
+  assert.equal(runtime.controller.buildTelemetry, originalBuild);
+  await runtime.controller.runCycle();
+  assert.equal(
+    runtime.watchdog.kickCount,
+    0,
+    "Once latched, the EMS must not resume kicking until the process restarts"
+  );
+});
+
+test("Lost inverter link drives the safe state and keeps kicking: no reboot loop", async () => {
+  const runtime = createEmsRuntime();
+  const ready = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(ready.clusterMode, "normal_dispatch");
+  const kicksBefore = runtime.watchdog.kickCount;
+  const holdOpenBefore = runtime.inverter.holdOpenCount;
+
+  const originalRead = runtime.inverter.readState.bind(runtime.inverter);
+  runtime.inverter.readState = async () => {
+    throw new Error("Modbus link down");
+  };
+
+  for (let cycle = 0; cycle < 6; cycle += 1) {
+    runtime.clock.advanceMs(1_000);
+    const telemetry = await runtime.controller.runCycle();
+    assert.equal(telemetry.clusterMode, "safe_shutdown");
+    assert.equal(telemetry.dataQuality, "stale");
+    assert.ok(
+      telemetry.activeFaults.some((fault) => fault.incidentKey === "equipment_link:inverter")
+    );
+  }
+
+  assert.equal(runtime.watchdog.kickCount, kicksBefore + 6, "Healthy controller keeps kicking");
+  assert.equal(runtime.watchdog.failSafeReasons.length, 1, "Fail-safe triggered once on entry");
+  assert.ok(runtime.inverter.holdOpenCount > holdOpenBefore, "Inverter asked to hold the bus open");
+  assert.ok(
+    runtime.canBus.commandHistory.at(-1).every((command) => command.contactorCommandClosed === false),
+    "All node contactors commanded open"
+  );
+  assert.equal(
+    runtime.journal.events.filter((event) => event.kind === "ems.equipment_link_fault").length,
+    1
+  );
+  assert.ok(!runtime.journal.events.some((event) => event.kind === "ems.fail_safe_latched"));
+
+  runtime.inverter.readState = originalRead;
+  runtime.clock.advanceMs(1_000);
+  const recovering = await runtime.controller.runCycle();
+  assert.equal(recovering.clusterMode, "startup_equalization", "Startup re-runs after link recovery");
+  assert.ok(
+    runtime.hmi.frames.at(-1).alerts.some(
+      (alert) => alert.incidentKey === "equipment_link:inverter" && alert.state === "cleared"
+    )
+  );
+  const resumed = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(resumed.clusterMode, "normal_dispatch");
+});
+
+test("Node-bus write failure is an external fault, not a controller failure", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  const kicksBefore = runtime.watchdog.kickCount;
+  const originalWrite = runtime.canBus.writeCommands.bind(runtime.canBus);
+  let failNext = true;
+  runtime.canBus.writeCommands = async (commands) => {
+    if (failNext) {
+      failNext = false;
+      throw new Error("CAN transceiver bus-off");
+    }
+    return originalWrite(commands);
+  };
+
+  runtime.clock.advanceMs(1_000);
+  const telemetry = await runtime.controller.runCycle();
+  assert.equal(telemetry.clusterMode, "safe_shutdown");
+  assert.ok(telemetry.activeFaults.some((fault) => fault.incidentKey === "equipment_link:node_bus"));
+  assert.equal(runtime.watchdog.kickCount, kicksBefore + 1);
+});
+
+test("A remote force override is dropped on equipment link loss and never resumed", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  const ack = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "force_charge", { currentA: 8 })
+  );
+  assert.equal(ack.status, "completed");
+  assert.ok(runtime.controller.remoteOverride, "Override active before link loss");
+
+  const originalRead = runtime.inverter.readState.bind(runtime.inverter);
+  runtime.inverter.readState = async () => {
+    throw new Error("Modbus link down");
+  };
+  runtime.clock.advanceMs(1_000);
+  await runtime.controller.runCycle();
+  runtime.inverter.readState = originalRead;
+
+  assert.equal(runtime.controller.remoteOverride, undefined, "Override cleared on link loss");
+  const resumed = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(resumed.clusterMode, "normal_dispatch");
+  assert.equal(runtime.controller.remoteOverride, undefined, "Override not restored on recovery");
+});
+
+test("A hung control cycle stops the kick and the daemon refuses an overlapping cycle", async () => {
+  const runtime = createEmsRuntime();
+  runtime.hmi.render = () => new Promise(() => {});
+  void runtime.controller.runCycle();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(runtime.watchdog.kickCount, 0, "No kick while the cycle is hung");
+
+  const daemon = new ClusterEmsDaemon({
+    config: createDefaultConfig(),
+    cycle: { intervalMs: 30_000, runOnStart: false },
+    http: { host: "127.0.0.1", port: 0 },
+    canBus: { kind: "state-file", statusesPath: "unused", diagnosticsPath: "unused", commandsPath: "unused" },
+    inverter: { kind: "state-file", statePath: "unused", setpointPath: "unused" },
+    hmi: { kind: "file", snapshotPath: "unused" },
+    watchdog: { kind: "file", heartbeatPath: "unused" },
+    journal: { kind: "jsonl-file", path: "unused" }
+  });
+  let releaseHungCycle;
+  let calls = 0;
+  daemon.controller = {
+    runCycle: () => {
+      calls += 1;
+      return new Promise((resolve) => {
+        releaseHungCycle = resolve;
+      });
+    }
+  };
+  await daemon.start();
+  try {
+    const hung = daemon.runCycle();
+    const response = await fetch(`${daemon.snapshotState().httpAddress}/run-cycle`, { method: "POST" });
+    assert.equal(response.status, 409);
+    assert.equal(calls, 1, "Second cycle must not start beside the hung one");
+    releaseHungCycle({});
+    await hung;
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test("clear_fault_latch re-arms startup after a timed-out startup", async () => {
+  const runtime = createEmsRuntime({
+    nodes: [createNode({ nodeAddress: 1, socPct: 48, packVoltageMv: 51200 })]
+  });
+  let telemetry = await runtime.controller.runCycle();
+  for (let cycle = 0; cycle < 15 && telemetry.clusterMode !== "safe_shutdown"; cycle += 1) {
+    runtime.clock.advanceMs(1_000);
+    telemetry = await runtime.controller.runCycle();
+  }
+  assert.equal(telemetry.clusterMode, "safe_shutdown");
+  assert.equal(telemetry.startupStatus?.phase, "failed");
+
+  const rejected = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "force_charge", { currentA: 5 })
+  );
+  assert.equal(rejected.status, "rejected", "Dispatch commands stay blocked in safe shutdown");
+
+  runtime.canBus.nodes.push(createNode({ nodeAddress: 2, socPct: 50, packVoltageMv: 51300 }));
+  const cleared = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 2, "clear_fault_latch")
+  );
+  assert.equal(cleared.status, "completed", cleared.reason);
+
+  runtime.clock.advanceMs(1_000);
+  telemetry = await runtime.controller.runCycle();
+  assert.equal(telemetry.clusterMode, "startup_equalization");
+  assert.notEqual(telemetry.startupStatus?.phase, "failed");
+});
+
+test("clear_fault_latch rejects when nothing is latched, for unauthorised roles, and audits real clears", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  const noop = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "clear_fault_latch")
+  );
+  assert.equal(noop.status, "rejected");
+  assert.match(noop.reason, /No latched fault/);
+
+  const latched = createEmsRuntime({
+    nodes: [createNode({ nodeAddress: 1, socPct: 48, packVoltageMv: 51200 })]
+  });
+  await runUntilMode(latched, ["safe_shutdown"]);
+  const operator = await latched.controller.applyRemoteCommand(
+    buildEmsCommand(latched, 1, "clear_fault_latch", {}, { role: "operator" })
+  );
+  assert.equal(operator.status, "rejected", "operator role may not clear a latch");
+  assert.equal(latched.controller.clusterMode, "safe_shutdown");
+
+  const service = await latched.controller.applyRemoteCommand(
+    buildEmsCommand(latched, 2, "clear_fault_latch")
+  );
+  assert.equal(service.status, "completed", service.reason);
+  const audit = latched.journal.events.find((event) => event.kind === "ems.fault_latch_cleared");
+  assert.ok(audit, "a real clear is journalled");
+  assert.equal(audit.metadata.role, "service");
+});
+
+test("acknowledge_alarm marks active incidents acknowledged and emits one alert each", async () => {
+  const runtime = createEmsRuntime({
+    nodes: [
+      createNode({ nodeAddress: 1, socPct: 48 }),
+      createNode({ nodeAddress: 2, socPct: 50, faultFlags: ["over_temperature"] })
+    ]
+  });
+  let telemetry = await runtime.controller.runCycle();
+  const incident = telemetry.activeFaults.find((fault) => fault.code === "over_temperature");
+  assert.ok(incident, "Expected an over-temperature incident");
+  await runtime.controller.drainAlerts();
+
+  const ack = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "acknowledge_alarm", { incidentKeys: [incident.incidentKey] }, {
+      role: "operator",
+      requestedBy: "operator@test"
+    })
+  );
+  assert.equal(ack.status, "completed", ack.reason);
+  const alerts = await runtime.controller.drainAlerts();
+  assert.deepEqual(alerts.map((alert) => alert.state), ["acknowledged"]);
+
+  runtime.clock.advanceMs(1_000);
+  telemetry = await runtime.controller.runCycle();
+  const stillActive = telemetry.activeFaults.find((fault) => fault.incidentKey === incident.incidentKey);
+  assert.equal(stillActive?.acknowledgedBy, "operator@test");
+
+  const unknown = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 2, "acknowledge_alarm", { incidentKeys: ["no_such_incident"] }, {
+      role: "operator"
+    })
+  );
+  assert.equal(unknown.status, "rejected");
+});
+
+test("force_charge override does not overwrite the configured dispatch strategy", async () => {
+  const runtime = createEmsRuntime();
+  const ready = await runUntilMode(runtime, ["normal_dispatch", "degraded"]);
+  assert.ok(["normal_dispatch", "degraded"].includes(ready.clusterMode));
+
+  const modeAck = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "set_dispatch_mode", { dispatchStrategy: "soc_weighted" })
+  );
+  assert.equal(modeAck.status, "completed", modeAck.reason);
+
+  const overrideAck = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 2, "force_charge", { currentA: 10 })
+  );
+  assert.equal(overrideAck.status, "completed", overrideAck.reason);
+
+  runtime.clock.advanceMs(1_000);
+  const telemetry = await runtime.controller.runCycle();
+  assert.equal(telemetry.dispatchStrategy, "soc_weighted");
+});
+
+test("Allocator: equal_current splits evenly and respects the per-node cap", () => {
+  const nodes = [createNode({ nodeAddress: 1 }), createNode({ nodeAddress: 2 }), createNode({ nodeAddress: 3 })];
+  const even = allocateCurrent({
+    strategy: "equal_current",
+    direction: "charge",
+    availableCurrentA: 30,
+    nodes,
+    maxCurrentPerNodeA: 20,
+    supervisionTimeoutMs: 1_500
+  });
+  assert.deepEqual(even.map((entry) => Math.round(entry.chargeCurrentA * 1000) / 1000), [10, 10, 10]);
+
+  const capped = allocateCurrent({
+    strategy: "equal_current",
+    direction: "discharge",
+    availableCurrentA: 100,
+    nodes,
+    maxCurrentPerNodeA: 20,
+    supervisionTimeoutMs: 1_500
+  });
+  assert.ok(capped.every((entry) => entry.dischargeCurrentA <= 20 + 1e-6));
+  assert.ok(Math.abs(capped.reduce((sum, entry) => sum + entry.dischargeCurrentA, 0) - 60) < 1e-6);
+});
+
+test("Allocator: soc_weighted favours low-SoC nodes on charge and high-SoC nodes on discharge", () => {
+  const nodes = [
+    createNode({ nodeAddress: 1, socPct: 20 }),
+    createNode({ nodeAddress: 2, socPct: 80 })
+  ];
+  const charge = allocateCurrent({
+    strategy: "soc_weighted",
+    direction: "charge",
+    availableCurrentA: 20,
+    nodes,
+    maxCurrentPerNodeA: 50,
+    supervisionTimeoutMs: 1_500
+  });
+  assert.ok(charge[0].chargeCurrentA > charge[1].chargeCurrentA);
+  assert.ok(Math.abs(charge[0].chargeCurrentA + charge[1].chargeCurrentA - 20) < 1e-6);
+
+  const discharge = allocateCurrent({
+    strategy: "soc_weighted",
+    direction: "discharge",
+    availableCurrentA: 20,
+    nodes,
+    maxCurrentPerNodeA: 50,
+    supervisionTimeoutMs: 1_500
+  });
+  assert.ok(discharge[1].dischargeCurrentA > discharge[0].dischargeCurrentA);
+});
+
+test("Allocator: temperature_weighted gives hotter nodes less current", () => {
+  const nodes = [
+    createNode({ nodeAddress: 1, temperatureDeciC: 250 }),
+    createNode({ nodeAddress: 2, temperatureDeciC: 450 })
+  ];
+  const allocation = allocateCurrent({
+    strategy: "temperature_weighted",
+    direction: "charge",
+    availableCurrentA: 20,
+    nodes,
+    maxCurrentPerNodeA: 50,
+    supervisionTimeoutMs: 1_500
+  });
+  assert.ok(allocation[0].chargeCurrentA > allocation[1].chargeCurrentA);
+});
+
+test("Allocator: excludes faulted, locked-out, not-ready and stale nodes", () => {
+  const nodes = [
+    createNode({ nodeAddress: 1 }),
+    createNode({ nodeAddress: 2, faultFlags: ["bms_trip"] }),
+    createNode({ nodeAddress: 3, maintenanceLockout: true }),
+    createNode({ nodeAddress: 4, serviceLockout: true }),
+    createNode({ nodeAddress: 5, readyForConnection: false }),
+    createNode({ nodeAddress: 6, heartbeatAgeMs: 5_000 })
+  ];
+  const allocation = allocateCurrent({
+    strategy: "equal_current",
+    direction: "charge",
+    availableCurrentA: 15,
+    nodes,
+    maxCurrentPerNodeA: 20,
+    supervisionTimeoutMs: 1_500
+  });
+  assert.deepEqual(allocation.map((entry) => entry.nodeAddress), [1]);
+  assert.ok(Math.abs(allocation[0].chargeCurrentA - 15) < 1e-6);
+});
+
+
+// ---------------------------------------------------------------------------
+// Milestone 1: capability-aware assets. The EMS refuses what an asset cannot
+// physically do (docs/adr/0001-power-topology.md).
+// ---------------------------------------------------------------------------
+
+function configWithProfiles(profiles) {
+  return { ...createDefaultConfig(), assetProfiles: profiles };
+}
+
+test("Capability: unknown assets default to observable and are never commanded", async () => {
+  const runtime = createEmsRuntime({
+    config: configWithProfiles([createNodeProfile("node-01")])
+  });
+  const telemetry = await runtime.controller.runCycle();
+  const sentTo = new Set(runtime.canBus.commandHistory.flat().map((command) => command.nodeId));
+  assert.ok(!sentTo.has("node-02"), "undeclared node-02 must receive no command");
+  assert.equal(
+    telemetry.nodeSocBreakdown.find((node) => node.nodeId === "node-02").controlAuthority,
+    "observable"
+  );
+  assert.ok(
+    runtime.journal.events.some(
+      (event) => event.kind === "capability.refused" && event.message.includes("node-02")
+    )
+  );
+  assert.equal(createCapabilityRegistry([]).profileFor("anything").controlAuthority, "observable");
+});
+
+test("Capability: switchable DC-parallel nodes get contactor commands but no per-node current", async () => {
+  const runtime = createEmsRuntime({
+    config: configWithProfiles([
+      createNodeProfile("node-01", { controlAuthority: "switchable" }),
+      createNodeProfile("node-02", { controlAuthority: "switchable" })
+    ])
+  });
+  const ready = await runUntilMode(runtime, ["normal_dispatch"]);
+  assert.equal(ready.clusterMode, "normal_dispatch", "switching is still possible");
+  runtime.clock.advanceMs(1_000);
+  await runtime.controller.runCycle();
+
+  const lastCommands = runtime.canBus.commandHistory.at(-1);
+  assert.equal(lastCommands.length, 2);
+  for (const command of lastCommands) {
+    assert.equal(command.chargeSetpointA, 0);
+    assert.equal(command.dischargeSetpointA, 0);
+  }
+  assert.ok(lastCommands.some((command) => command.contactorCommandClosed));
+  const setpoint = runtime.inverter.setpoints.at(-1);
+  assert.equal(setpoint.operatingMode, "charge", "site-level power still goes to the inverter");
+  assert.ok(setpoint.aggregateChargeCurrentA > 0);
+  assert.ok(
+    runtime.journal.events.some(
+      (event) => event.kind === "capability.refused" && /not dispatchable/.test(event.message)
+    )
+  );
+});
+
+test("Capability: dispatchable nodes keep their per-node setpoints (unchanged behaviour)", async () => {
+  const runtime = createEmsRuntime();
+  await runUntilMode(runtime, ["normal_dispatch"]);
+  runtime.clock.advanceMs(1_000);
+  await runtime.controller.runCycle();
+  const lastCommands = runtime.canBus.commandHistory.at(-1);
+  assert.ok(lastCommands.some((command) => command.chargeSetpointA > 0));
+});
+
+test("Capability: per-node force commands and weighted strategies are refused without dispatchable assets", async () => {
+  const runtime = createEmsRuntime({
+    config: configWithProfiles([
+      createNodeProfile("node-01", { controlAuthority: "switchable" }),
+      createNodeProfile("node-02", { controlAuthority: "switchable" })
+    ])
+  });
+  await runUntilMode(runtime, ["normal_dispatch"]);
+
+  const targeted = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 1, "force_charge", { currentA: 5 }, { target: { nodeIds: ["node-01"] } })
+  );
+  assert.equal(targeted.status, "rejected");
+  assert.match(targeted.reason, /node-01 cannot regulate its own current/);
+
+  const siteLevel = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 2, "force_charge", { currentA: 5 })
+  );
+  assert.equal(siteLevel.status, "completed", "site-level force goes through the inverter");
+
+  const weighted = await runtime.controller.applyRemoteCommand(
+    buildEmsCommand(runtime, 3, "set_dispatch_mode", { dispatchStrategy: "soc_weighted" })
+  );
+  assert.equal(weighted.status, "rejected");
+  assert.match(weighted.reason, /needs at least one dispatchable asset/);
+});
+
+test("Capability: a faulted observable asset is not isolated by ClusterStore; the gap is journalled", async () => {
+  const runtime = createEmsRuntime({
+    nodes: [
+      createNode({ nodeAddress: 1 }),
+      createNode({ nodeAddress: 2, faultFlags: ["over_temperature"] })
+    ],
+    config: configWithProfiles([createNodeProfile("node-01")])
+  });
+  const isolated = [];
+  runtime.canBus.isolateNode = async (nodeId) => {
+    isolated.push(nodeId);
+  };
+  await runtime.controller.runCycle();
+  assert.deepEqual(isolated, []);
+  assert.ok(
+    runtime.journal.events.some(
+      (event) => event.kind === "capability.refused" && /node-02 needs isolation/.test(event.message)
+    )
+  );
+});
+
+test("Capability: physically impossible profiles are rejected at load", () => {
+  const bad = createNodeProfile("node-01", {
+    controlAuthority: "dispatchable",
+    topology: "dc_parallel_member"
+  });
+  assert.match(validateCapabilityProfile(bad).join(" "), /cannot be dispatchable/);
+  assert.match(
+    validateCapabilityProfile({ ...createNodeProfile("x"), kind: "unknown" }).join(" "),
+    /unknown kind can only be observable/
+  );
+  assert.match(
+    validateCapabilityProfile({ ...createNodeProfile("x"), validation: { basis: "none" } }).join(" "),
+    /requires a validation basis/
+  );
+  assert.throws(() => createCapabilityRegistry([bad]), /Invalid capability profile/);
+  assert.throws(
+    () => createEmsRuntime({ config: configWithProfiles([bad]) }),
+    /Invalid capability profile/
+  );
+  assert.ok(ClusterEmsController);
+});
+
+// Runner: keep at the end of the file so every test() above is registered.
 let failures = 0;
 for (const testCase of testCases) {
   try {

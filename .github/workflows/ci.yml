@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node:
+    name: Node services (typecheck, tests, smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:reference-model
+      - run: npm run test:overlay-adapter
+      - run: npm run sim:smoke
+      - name: Observe demo (SIMULATED; fails unless the bundle verifies and every tampering is detected)
+        run: npm run demo:observe -- --out "$RUNNER_TEMP/observe-demo"
+      - name: Live-config structure check (no endpoint probes)
+        run: npm run check:live-readiness
+
+  firmware-host:
+    name: Firmware host CTest (node-firmware runtime + BSP stubs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build gcc
+      - name: Configure
+        run: cmake -S firmware/clusterstore-firmware -B build/host -G Ninja -DCS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build/host
+      - name: Test
+        run: ctest --test-dir build/host --output-on-failure
+
+  firmware-arm:
+    name: Firmware ARM images (STM32G474, HAL)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ARM toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Configure
+        run: >
+          cmake -S firmware/clusterstore-firmware -B build/arm -G Ninja
+          -DCMAKE_BUILD_TYPE=MinSizeRel
+          -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/firmware/clusterstore-firmware/cmake/arm-none-eabi.cmake
+          -DCS_BUILD_TESTS=OFF
+          -DCS_G474_USE_HAL=ON
+          -DCS_BUILD_CAN_BENCH_APP=ON
+          -DCS_BUILD_NATIVE_NODE_APP=ON
+          -DCS_BUILD_BOOTLOADER=ON
+      - name: Build
+        run: cmake --build build/arm
+      - name: Collect images
+        run: |
+          mkdir -p artifacts
+          # Image targets are extension-less ELF files named cs_*_g474*.
+          for image in $(find build/arm -maxdepth 3 -type f -name 'cs_*_g474*' ! -name '*.*'); do
+            name=$(basename "$image")
+            cp "$image" "artifacts/${name}.elf"
+            arm-none-eabi-objcopy -O binary "$image" "artifacts/${name}.bin"
+            arm-none-eabi-size "$image"
+          done
+          ls -la artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stm32g474-images
+          path: artifacts/
+          if-no-files-found: warn

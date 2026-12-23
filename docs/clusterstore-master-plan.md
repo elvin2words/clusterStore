@@ -1,5 +1,10 @@
 # ClusterStore Master Plan
 
+> **Note (2026-12-22):** this plan predates the Observe-first direction. Its vision and
+> capability scope are background only. Its readiness, audit and TODO sections are
+> historical. Current state, milestones and the roadmap are in [status.md](status.md);
+> deferred ideas are in [later.md](later.md).
+
 ## Purpose
 
 This document is the single planning reference for ClusterStore across node firmware, the Cluster EMS, the UtilityCore bridge, and the fleet layer above it.

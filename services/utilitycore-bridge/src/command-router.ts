@@ -28,7 +28,8 @@ export function validateRemoteCommand(
     "force_discharge",
     "set_dispatch_mode",
     "set_maintenance_mode",
-    "clear_fault_latch"
+    "clear_fault_latch",
+    "acknowledge_alarm"
   ]);
 
   if (!command.id) {
@@ -136,6 +137,15 @@ export function validateRemoteCommand(
     )
   ) {
     issues.push("set_dispatch_mode requires a supported dispatchStrategy.");
+  }
+
+  if (
+    command.type === "acknowledge_alarm" &&
+    payload.incidentKeys !== undefined &&
+    (!Array.isArray(payload.incidentKeys) ||
+      payload.incidentKeys.some((key) => typeof key !== "string" || key.length === 0))
+  ) {
+    issues.push("acknowledge_alarm payload.incidentKeys must be an array of non-empty strings.");
   }
 
   if (

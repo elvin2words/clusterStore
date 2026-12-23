@@ -8,4 +8,8 @@ services/*/config/certs/*.crt
 services/*/config/certs/*.key
 *.js.map
 misc/
-.claude/ 
+.claude/
+
+# Observe demo output and device keys
+demo-output/
+*.key.pem

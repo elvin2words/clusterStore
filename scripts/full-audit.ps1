@@ -1,52 +1,32 @@
+param(
+    # Skip the STM32 firmware toolchain steps (environment check + ARM build).
+    [switch]$SkipFirmware
+)
+
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 
+function Test-CommandAvailable([string]$Name) {
+    return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
 $steps = @(
-    @{
-        Name = "TypeScript checks"
-        Command = { & cmd /c npm run check }
-    },
-    @{
-        Name = "Node test suite"
-        Command = { & cmd /c npm test }
-    },
-    @{
-        Name = "TypeScript build"
-        Command = { & cmd /c npm run build }
-    },
-    @{
-        Name = "Firmware binding tests"
-        Command = { & cmd /c npm run test:firmware-binding }
-    },
-    @{
-        Name = "Overlay adapter tests"
-        Command = { & cmd /c npm run test:overlay-adapter }
-    },
-    @{
-        Name = "Simulation smoke test"
-        Command = { & cmd /c npm run sim:smoke }
-    },
-    @{
-        Name = "Daemon stack smoke test"
-        Command = { & cmd /c npm run smoke:stack }
-    },
-    @{
-        Name = "Live readiness validation"
-        Command = { & cmd /c npm run check:live-readiness }
-    },
-    @{
-        Name = "Firmware environment check"
-        Command = { & cmd /c npm run firmware:check }
-    },
-    @{
-        Name = "ARM firmware build"
-        Command = { & cmd /c npm run firmware:build:arm }
-    }
+    @{ Name = "TypeScript checks"; Script = "check" },
+    @{ Name = "Node test suite"; Script = "test" },
+    @{ Name = "TypeScript build"; Script = "build" },
+    @{ Name = "Reference-model tests (JS model of boot/persistence rules)"; Script = "test:reference-model" },
+    @{ Name = "Overlay adapter tests"; Script = "test:overlay-adapter" },
+    @{ Name = "Simulation smoke test"; Script = "sim:smoke" },
+    @{ Name = "Daemon stack smoke test"; Script = "smoke:stack" },
+    @{ Name = "Live readiness validation"; Script = "check:live-readiness" },
+    @{ Name = "Firmware environment check"; Script = "firmware:check"; Firmware = $true; Requires = "arm-none-eabi-gcc" },
+    @{ Name = "ARM firmware build"; Script = "firmware:build:arm"; Firmware = $true; Requires = "arm-none-eabi-gcc" }
 )
 
 $results = @()
+$failed = $false
 
 Push-Location $repoRoot
 try {
@@ -54,26 +34,27 @@ try {
         Write-Host ""
         Write-Host ("=== {0} ===" -f $step.Name) -ForegroundColor Cyan
 
-        $started = Get-Date
-        try {
-            & $step.Command
-            $duration = ((Get-Date) - $started).TotalSeconds
-            $results += [pscustomobject]@{
-                Name = $step.Name
-                Status = "PASS"
-                Seconds = [Math]::Round($duration, 2)
-            }
-        } catch {
-            $duration = ((Get-Date) - $started).TotalSeconds
-            $results += [pscustomobject]@{
-                Name = $step.Name
-                Status = "FAIL"
-                Seconds = [Math]::Round($duration, 2)
-            }
+        $isFirmware = $step.ContainsKey("Firmware") -and $step.Firmware
+        if ($isFirmware -and ($SkipFirmware -or -not (Test-CommandAvailable $step.Requires))) {
+            $reason = if ($SkipFirmware) { "-SkipFirmware" } else { "$($step.Requires) not on PATH" }
+            Write-Host ("SKIP ({0})" -f $reason) -ForegroundColor Yellow
+            $results += [pscustomobject]@{ Name = $step.Name; Status = "SKIP"; Seconds = 0 }
+            continue
+        }
 
+        $started = Get-Date
+        # Native commands do not throw on non-zero exit codes; check explicitly.
+        & cmd /c npm run $step.Script
+        $exitCode = $LASTEXITCODE
+        $duration = [Math]::Round(((Get-Date) - $started).TotalSeconds, 2)
+        $status = if ($exitCode -eq 0) { "PASS" } else { "FAIL" }
+        $results += [pscustomobject]@{ Name = $step.Name; Status = $status; Seconds = $duration }
+
+        if ($exitCode -ne 0) {
+            $failed = $true
             Write-Host ""
-            Write-Host ("Audit failed during: {0}" -f $step.Name) -ForegroundColor Red
-            throw
+            Write-Host ("Audit failed during: {0} (exit code {1})" -f $step.Name, $exitCode) -ForegroundColor Red
+            break
         }
     }
 } finally {
@@ -83,3 +64,7 @@ try {
 Write-Host ""
 Write-Host "=== Audit Summary ===" -ForegroundColor Green
 $results | Format-Table -AutoSize
+
+if ($failed) {
+    exit 1
+}
